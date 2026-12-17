@@ -25,7 +25,7 @@ Pop-Location
 
 ```powershell
 $engine = '..\work\Forkei-BalatroAI\engine-py'
-& "$engine\.venv\Scripts\python.exe" -m unittest test_engine test_compare_training test_evaluate_pair
+& "$engine\.venv\Scripts\python.exe" -m unittest test_engine test_compare_training test_evaluate_pair test_probe_skip
 Push-Location $engine
 $env:PYO3_PYTHON = (Resolve-Path '.venv\Scripts\python.exe').Path
 $env:Path = "$(& $env:PYO3_PYTHON -c 'import sys;print(sys.base_prefix)');$env:Path"
@@ -45,3 +45,9 @@ Pop-Location
 [实验设计与复现步骤](BLUE_GOLD_V1.md) 包括从同一权重出发的速度对比、奖励对比和评估方法。
 
 [2026 年 12 月 17 日实验结果](RESULTS_2026-12-17.md) 汇总 501 万步的奖励对照、独立评估、行为统计和本机速度。
+
+## 本地复盘
+
+双击 `local_report.cmd` 可查看 `runs` 下最近一次有结果的跳盲实验。脚本只读取本机已有的配对结果，用 Python 标准库统计并更新该次实验的 `report.md`。默认不加载模型、不联网、不启动训练。
+
+[经济规则与跳盲研究](SKIP_ECONOMY.md) 包括开局对照、独立复测、奖励建议和可选的本地千问复查步骤。
