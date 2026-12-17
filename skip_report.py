@@ -150,6 +150,17 @@ def write_report(folder, rows, seeds, ante, blind, *, qwen=False):
     return report
 
 
+def read_games(folder):
+    with (folder / "games.csv").open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        for k in ("won", "truncated", "original", "highest_boss"):
+            r[k] = int(r[k])
+        if r["won"] not in (0, 1) or r["truncated"] not in (0, 1) or not 0 <= r["highest_boss"] <= 8:
+            raise ValueError("Invalid outcome")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, nargs="?")
@@ -164,13 +175,7 @@ def main():
         if not panels:
             parser.error("No completed skip evaluation found")
         args.folder = max(panels, key=lambda p: p.stat().st_mtime).parent
-    with (args.folder / "games.csv").open(encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
-    for r in rows:
-        for k in ("won", "truncated", "original", "highest_boss"):
-            r[k] = int(r[k])
-        if r["won"] not in (0, 1) or r["truncated"] not in (0, 1) or not 0 <= r["highest_boss"] <= 8:
-            raise ValueError("Invalid outcome")
+    rows = read_games(args.folder)
     path = args.folder / "summary.json"
     if path.exists():
         cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -184,9 +189,14 @@ def main():
                 or any(r["tag"] != cfg["opening_tag"] for r in rows)):
             raise ValueError("Inconsistent filtered panel")
     else:
-        seeds = [f"DEV{i:05d}" for i in range(cfg["first"], cfg["first"] + cfg["n"])]
+        panel = cfg.get("panel", "DEV")
+        seeds = [f"{panel}{i:05d}" for i in range(cfg["first"], cfg["first"] + cfg["n"])]
     report = write_report(args.folder, rows, seeds, cfg["ante"], cfg["blind"], qwen=args.qwen)
     if args.show:
+        if (args.folder / "opening_result.json").is_file():
+            from opening_policy import checked_report
+            print(checked_report(args.folder))
+            print("以下为所有开局都打或都跳的单独对照，未使用标签决策表。\n")
         print(report.read_text(encoding="utf-8"))
         input("按回车关闭窗口")
     else:

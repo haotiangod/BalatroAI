@@ -7,9 +7,13 @@ param(
     [string]$Device = 'cuda',
     [ValidateSet('auto', 'bf16', 'fp16', 'off')]
     [string]$Amp = 'auto',
-    [ValidateSet('ante', 'blind')]
+    [ValidateSet('ante', 'blind', 'position')]
     [string]$RewardMode = 'ante',
+    [ValidateRange(1, 10)]
+    [double]$BlindTemperature = 1.0,
     [int]$MicroBatch = 1024,
+    [ValidateRange(1, 128)]
+    [double]$MinRamGB = 2.0,
     [int]$EvalN = 500,
     [int]$EvalEvery = 1000000,
     [ValidateRange(0.1, 1440)]
@@ -65,6 +69,7 @@ foreach ($key in @('Resume', 'InitModel')) {
 $reward = @{
     reward_blind_base = $(if ($RewardMode -eq 'blind') { 0.1 } else { 0.0 })
     reward_ante_clear = $(if ($RewardMode -eq 'ante') { 0.1 } else { 0.0 })
+    reward_position_clear = $(if ($RewardMode -eq 'position') { 0.1 } else { 0.0 })
     reward_blind_scale_with_ante = $false
     reward_boss_extra = 0.0
     reward_win_bonus = 1.0
@@ -89,8 +94,9 @@ $envJson = (($reward + @{
 $manifestPath = Join-Path $RunDir 'profile.json'
 if (Test-Path -LiteralPath $manifestPath) {
     $old = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
-    if ($old.reward.reward_blind_base -ne $reward.reward_blind_base -or $old.engine_env_json.preview -ne $preview) {
-        throw 'Use a new -RunDir when changing the reward mode or preview.'
+    $oldTemperature = if ($null -eq $old.blind_temperature) { 1.0 } else { $old.blind_temperature }
+    if ($old.reward_mode -ne $RewardMode -or $old.engine_env_json.preview -ne $preview -or $oldTemperature -ne $BlindTemperature) {
+        throw 'Use a new -RunDir when changing the reward mode, exploration temperature or preview.'
     }
 }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
@@ -104,6 +110,7 @@ New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
     seed_policy = 'unrestricted-all-gold-profile'
     env_seed_start = $EnvSeedStart
     reward_mode = $RewardMode
+    blind_temperature = $BlindTemperature
     amp = $Amp
     resume = $Resume
     init_model = $InitModel
@@ -120,8 +127,10 @@ $arguments = @(
     '--total-steps', $TotalSteps,
     '--device', $Device,
     '--amp', $Amp,
+    '--blind-temperature', $BlindTemperature,
     '--env-seed-start', $EnvSeedStart,
     '--micro-batch', $MicroBatch,
+    '--min-ram-gb', $MinRamGB,
     '--eval-n', $EvalN,
     '--eval-every', $EvalEvery,
     '--lr-horizon', $LrHorizon,

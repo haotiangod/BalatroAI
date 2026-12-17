@@ -25,7 +25,10 @@ class EngineTests(unittest.TestCase):
     def test_reward_bindings(self):
         be.BalatroVecEnv(1, dict(reward_loss_fixed=-1., reward_ante_clear=.1,
                                  reward_blind_base=0., reward_blind_scale_with_ante=False))
-        for key in ("reward_ante_clear", "reward_loss_fixed"):
+        be.BalatroVecEnv(1, dict(reward_position_clear=.1, reward_blind_base=0., reward_boss_extra=0.))
+        with self.assertRaises(ValueError):
+            be.BalatroVecEnv(1, dict(reward_position_clear=-.1))
+        for key in ("reward_ante_clear", "reward_loss_fixed", "reward_position_clear"):
             with self.assertRaises(ValueError):
                 be.BalatroVecEnv(1, {key: float("nan")})
 

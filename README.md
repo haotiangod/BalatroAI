@@ -25,11 +25,12 @@ Pop-Location
 
 ```powershell
 $engine = '..\work\Forkei-BalatroAI\engine-py'
-& "$engine\.venv\Scripts\python.exe" -m unittest test_engine test_compare_training test_evaluate_pair test_probe_skip
+& "$engine\.venv\Scripts\python.exe" -m unittest discover
 Push-Location $engine
 $env:PYO3_PYTHON = (Resolve-Path '.venv\Scripts\python.exe').Path
 $env:Path = "$(& $env:PYO3_PYTHON -c 'import sys;print(sys.base_prefix)');$env:Path"
 cargo test --locked --test goal
+cargo test --locked --test obs_v4 projected_payout
 Pop-Location
 ```
 
@@ -48,6 +49,10 @@ Pop-Location
 
 ## 本地复盘
 
-双击 `local_report.cmd` 可查看 `runs` 下最近一次有结果的跳盲实验。脚本只读取本机已有的配对结果，用 Python 标准库统计并更新该次实验的 `report.md`。默认不加载模型、不联网、不启动训练。
+双击 `local_report.cmd` 可查看 `runs` 下最近一次有结果的跳盲实验。脚本用 Python 标准库统计并更新该次实验的 `report.md`。若已测试首个小盲的标签决策表，会先核对结果并显示该项对照。默认不加载模型、不联网、不启动训练。
 
-[经济规则与跳盲研究](SKIP_ECONOMY.md) 包括开局对照、独立复测、奖励建议和可选的本地千问复查步骤。
+[经济规则与跳盲研究](SKIP_ECONOMY.md) 包括开局对照、独立复测、进度奖励和可选的本地千问复查步骤。
+
+[跳盲短训与标签决策表](SKIP_PILOT.md) 记录三组短训和独立的 2,048 对开局验证，附离线训练及评估命令。只有标签决策表改善了该次测试的早期进度，尚未出现通关。
+
+[本机与云端成本估算](GPU_COST.md) 列出本机耗时、Google Cloud 按时价和同等任务的换算方法。

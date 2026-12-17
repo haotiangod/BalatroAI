@@ -63,10 +63,33 @@ index d65ac96..e7a2a20 100644
                  self.acc.add_(st)
                  self._tick("eager fwd+bwd")
 diff --git a/engine-py/python/policy.py b/engine-py/python/policy.py
-index 21d8ad3..7d51752 100644
+index 21d8ad3..bc67c44 100644
 --- a/engine-py/python/policy.py
 +++ b/engine-py/python/policy.py
-@@ -1020,7 +1020,11 @@ class BalatroPolicy(nn.Module):
+@@ -328,6 +328,14 @@ def _masked_categorical(logits: torch.Tensor, mask: torch.Tensor):
+     return logits.masked_fill(~mask, NEG_INF)
+ 
+ 
++def blind_temperature(logits, legal, temperature):
++    """Soften only binary play/skip choices, before sampling AND PPO rescoring."""
++    if temperature == 1.0:
++        return logits
++    binary = legal[:, A_SELECT] & legal[:, A_SKIP] & (legal.sum(-1) == 2)
++    return torch.where(binary[:, None], logits / temperature, logits)
++
++
+ def _sample(logits: torch.Tensor, greedy: bool) -> torch.Tensor:
+     if greedy:
+         return logits.argmax(-1)
+@@ -497,6 +505,7 @@ class BalatroPolicy(nn.Module):
+ 
+         # --- heads ----------------------------------------------------------
+         self.type_head = nn.Linear(d_trunk, self.n_types)
++        self.blind_temperature = 1.0  # training only, deliberately absent from state_dict
+         self.value_head = nn.Linear(d_trunk, 1)
+         nn.init.orthogonal_(self.value_head.weight, 1.0)
+         nn.init.zeros_(self.value_head.bias)
+@@ -1020,7 +1029,11 @@ class BalatroPolicy(nn.Module):
  
          # attention pooling over present tokens
          po, pm = pool_src if pool_src is not None else (out, present)
@@ -79,10 +102,28 @@ index 21d8ad3..7d51752 100644
          w = F.softmax(scores, -1).unsqueeze(-1)
          pooled = (po * w).sum(1)
          trunk = self.trunk(torch.cat([pooled, out[:, self.L.t_glob]], -1))
+@@ -1506,6 +1519,8 @@ class BalatroPolicy(nn.Module):
+             # the type skip connection (docs/TYPE_SKIP.md): fp32 like every head here (autocast is
+             # off in this function); its zero-initialised last layer adds exactly 0
+             type_raw = type_raw + self.type_skip(obs["global"].float())
++        if not greedy:
++            type_raw = blind_temperature(type_raw, tm, self.blind_temperature)
+         type_logits = _masked_categorical(type_raw, tm)
+         if actions is None:
+             a_type = _sample_static(type_logits, greedy)
 diff --git a/engine-py/python/train_v3.py b/engine-py/python/train_v3.py
-index 415078c..cf181b7 100644
+index 415078c..c89a619 100644
 --- a/engine-py/python/train_v3.py
 +++ b/engine-py/python/train_v3.py
+@@ -164,7 +164,7 @@ import packed as P  # noqa: E402
+ import evalkit  # noqa: E402
+ import graph_update as GU  # noqa: E402
+ from policy import (  # noqa: E402
+-    BalatroPolicy, FP_LOGP, FP_VALUE, IP_COLS, IP_NTGT, IP_NTOK, IP_PTR, IP_SUB,
++    A_SELECT, A_SKIP, BalatroPolicy, FP_LOGP, FP_VALUE, IP_COLS, IP_NTGT, IP_NTOK, IP_PTR, IP_SUB,
+     IP_TGT, IP_TYPE, IP_VALID, K_BUCKETS, MAX_TGT, N_TOKENS, count_params,
+     needy_count_np, pick_ext, pick_k, token_counts_np,
+ )
 @@ -633,6 +633,8 @@ def build_parser() -> argparse.ArgumentParser:
      g.add_argument("--resume", default="", help="checkpoint with optimizer state")
      g.add_argument("--init-model", default="", help="warm-start weights only")
@@ -92,7 +133,16 @@ index 415078c..cf181b7 100644
      g.add_argument("--device", default="cuda")
      g = ap.add_argument_group("env")
      g.add_argument("--n-envs", type=int, default=512)
-@@ -708,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -672,6 +674,8 @@ def build_parser() -> argparse.ArgumentParser:
+                    help="give the net the engine-derived descriptor tables (what each joker, "
+                         "consumable, voucher, pack and boss does; docs/DESCRIPTORS.md) through "
+                         "a zero-initialised additive branch")
++    g.add_argument("--blind-temperature", type=float, default=1.0,
++                   help="training-only temperature for binary select/skip; 1 leaves logits unchanged")
+     g.add_argument("--type-skip", action="store_true",
+                    help="give the net the type skip connection (docs/TYPE_SKIP.md): a small MLP from the "
+                         "global observation vector added to the action-type logits, last layer zero-"
+@@ -708,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
      g.add_argument("--vf-coef", type=float, default=0.5)
      g.add_argument("--max-grad-norm", type=float, default=0.5)
      g.add_argument("--target-kl", type=float, default=0.0, help=">0: stop the update when exceeded")
@@ -101,7 +151,16 @@ index 415078c..cf181b7 100644
      g.add_argument("--no-graph", action="store_true", help="disable CUDA-graph acting")
      g.add_argument("--grad-checkpoint", action="store_true", help="less VRAM, ~12%% slower update")
      g.add_argument("--graph-update", action="store_true",
-@@ -866,7 +868,15 @@ def main() -> int:
+@@ -838,6 +842,8 @@ def lr_at(step: int, args) -> float:
+ 
+ def main() -> int:
+     args = build_parser().parse_args()
++    if not 1.0 <= args.blind_temperature <= 10.0:
++        raise ValueError("--blind-temperature must be in [1, 10]")
+     # (0.75x: the supervisor already waited for the full amount; leave room for
+     # the few seconds between its check and this one)
+     if commit_free_gb() < 0.75 * args.need_commit_gb:
+@@ -866,7 +872,15 @@ def main() -> int:
      torch.backends.cuda.matmul.allow_tf32 = True
      torch.backends.cudnn.allow_tf32 = True
      device = torch.device(args.device)
@@ -118,7 +177,15 @@ index 415078c..cf181b7 100644
      if args.vram_fraction > 0 and device.type == "cuda":
          torch.cuda.set_per_process_memory_fraction(args.vram_fraction)
  
-@@ -932,6 +942,8 @@ def main() -> int:
+@@ -911,6 +925,7 @@ def main() -> int:
+         log("type skip connection: global vector -> action-type logits "
+             + ("(from the start checkpoint)" if ts_ckpt else "(new, zero-initialised last layer)"))
+     policy.grad_checkpoint = bool(args.grad_checkpoint)
++    policy.blind_temperature = args.blind_temperature
+     log(f"policy parameters: {count_params(policy):,}")
+     optim = torch.optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5,
+                              fused=device.type == "cuda")
+@@ -932,6 +947,8 @@ def main() -> int:
          osd = optim.state_dict()
          osd["state"] = ck["optim"]["state"]
          optim.load_state_dict(osd)
@@ -127,7 +194,7 @@ index 415078c..cf181b7 100644
          global_step = int(ck.get("global_step", 0))
          best_score = float(ck.get("best_score", -1.0))
          log(f"resumed from {args.resume} @ {global_step:,}")
-@@ -1015,8 +1027,18 @@ def main() -> int:
+@@ -1015,8 +1032,18 @@ def main() -> int:
      vec = be.BalatroVecEnv(N, env_cfg, threads=args.threads)
      host, arrays = P.alloc_buffers(N)
      vec.bind_buffers(arrays)
@@ -148,7 +215,7 @@ index 415078c..cf181b7 100644
      obs_host = P.obs_dict(arrays["obs_f"], arrays["obs_i"])
  
      actor = PackedActor(policy, host, device, amp_dtype, greedy=False,
-@@ -1027,7 +1049,7 @@ def main() -> int:
+@@ -1027,7 +1054,7 @@ def main() -> int:
          policy, hp, amp_dtype, device,
          graph=args.graph_mode if args.graph_update else None,
          buckets=tuple(int(x) for x in args.graph_buckets.split(",")),
@@ -157,7 +224,17 @@ index 415078c..cf181b7 100644
      log(f"update: {'CUDA graphs (' + args.graph_mode + ')' if updater.active else 'eager'}")
  
      # ---- rollout storage (device, packed) -----------------------------------
-@@ -1115,6 +1137,10 @@ def main() -> int:
+@@ -1086,6 +1113,9 @@ def main() -> int:
+     clean_updates = 0
+ 
+     prog_csv = run_dir / "progress.csv"
++    choices_csv = run_dir / "blind_choices.csv"
++    if not choices_csv.exists():
++        choices_csv.write_text("global_step,binary_choices,skips\n", encoding="utf-8")
+     if not prog_csv.exists():
+         with open(prog_csv, "w", newline="") as f:
+             csv.writer(f).writerow(
+@@ -1115,6 +1145,10 @@ def main() -> int:
              d["pv_anneal"] = anneal.state()
          if with_optim:
              d["optim"] = optim.state_dict()
@@ -168,7 +245,7 @@ index 415078c..cf181b7 100644
              d["pool"] = list(pool.pool)
              if ema is not None:
                  d["ema"] = [e.detach().clone() for e in ema]
-@@ -1124,6 +1150,12 @@ def main() -> int:
+@@ -1124,6 +1158,12 @@ def main() -> int:
          os.replace(tmp, run_dir / "checkpoints" / name)
  
      eval_hist: deque[float] = deque(maxlen=3)
@@ -181,15 +258,28 @@ index 415078c..cf181b7 100644
      eval_seeds = evalkit.panel_seeds(args.eval_panel, args.eval_n)
  
      eval_stakes = [int(x) for x in args.eval_stakes.split(",") if x.strip()] or [args.stake]
-@@ -1201,6 +1233,7 @@ def main() -> int:
+@@ -1200,7 +1240,9 @@ def main() -> int:
+                 sl.set_curriculum(pool.pool)
  
          # ---------------- rollout ----------------
++        binary_choices = skips = 0
          t_act = t_env = 0.0
 +        cpu_start = time.process_time()
          t_roll0 = time.perf_counter()
          if sl is not None:
              sl.begin_rollout()
-@@ -1341,10 +1374,16 @@ def main() -> int:
+@@ -1231,6 +1273,10 @@ def main() -> int:
+             # then takes the env's fallback action, the row is marked invalid for the update, and
+             # the event is counted and described instead of ending the run in an IllegalActionError.
+             a_t = ipn[:, IP_TYPE]
++            binary = (type_mask_host[:, A_SELECT] & type_mask_host[:, A_SKIP]
++                      & (type_mask_host.sum(axis=1) == 2))
++            binary_choices += int(binary.sum())
++            skips += int((binary & (a_t == A_SKIP)).sum())
+             a_ok = a_t >= 0
+             bad = a_ok & (type_mask_host[lane_idx, np.where(a_ok, a_t, 0)] == 0)
+             if bad.any():
+@@ -1341,10 +1387,16 @@ def main() -> int:
                          micro //= 2
                          clean_updates = 0
                          log(f"[oom] micro-batch -> {micro}")
@@ -207,11 +297,13 @@ index 415078c..cf181b7 100644
                  if ema is not None:
                      ema_n += 1
                      d_ = min(args.ema_decay, (1.0 + ema_n) / (10.0 + ema_n))
-@@ -1405,6 +1444,15 @@ def main() -> int:
+@@ -1405,6 +1457,17 @@ def main() -> int:
  
          m = stats.means()
          t_tot = time.perf_counter() - t_roll0
 +        cpu_s = time.process_time() - cpu_start
++        with choices_csv.open("a", newline="") as f:
++            csv.writer(f).writerow([global_step, binary_choices, skips])
 +        with resource_csv.open("a", newline="") as f:
 +            csv.writer(f).writerow([
 +                global_step, round(t_tot, 5), round(cpu_s, 5), round(paused, 2),
@@ -223,7 +315,7 @@ index 415078c..cf181b7 100644
          sps = total / t_tot
          log(f"upd {update:5d} | step {global_step:>13,} | sps {sps:7,.0f} (roll {total / t_roll:7,.0f}: "
              f"act {t_act:.2f}s env {t_env:.2f}s | upd {t_up:.2f}s) | ante {m['ante']:.2f} win {m['win']:.3f} "
-@@ -1428,6 +1476,8 @@ def main() -> int:
+@@ -1428,6 +1491,8 @@ def main() -> int:
              save("nan_latest.pt")
              return 2
  
@@ -232,7 +324,7 @@ index 415078c..cf181b7 100644
          if global_step - last_eval >= args.eval_every:
              last_eval = global_step
              do_eval()
-@@ -1442,6 +1492,9 @@ def main() -> int:
+@@ -1442,6 +1507,9 @@ def main() -> int:
          do_eval()
      save("final.pt")
      save("final_model.pt", with_optim=False, averaged=True)
@@ -243,10 +335,10 @@ index 415078c..cf181b7 100644
      return 0
  
 diff --git a/engine-py/src/core.rs b/engine-py/src/core.rs
-index 1ce3e6c..d5fce1e 100644
+index 1ce3e6c..b00218d 100644
 --- a/engine-py/src/core.rs
 +++ b/engine-py/src/core.rs
-@@ -39,12 +39,22 @@ pub fn clear_margin(chips: f64, req: f64, decades: f64) -> f64 {
+@@ -39,12 +39,24 @@ pub fn clear_margin(chips: f64, req: f64, decades: f64) -> f64 {
  pub struct RewardConfig {
      /// Blind cleared -> blind_base * ante / goal (the goal ante, 8 by default).
      pub blind_base: f64,
@@ -258,6 +350,8 @@ index 1ce3e6c..d5fce1e 100644
      pub boss_extra: f64,
 +    /// Flat reward for each new highest ante cleared, up to and including the goal.
 +    pub ante_clear: f64,
++    /// Reward per new position reached by actually beating a blind, including skipped positions.
++    pub position_clear: f64,
      /// Bonus when the goal ante's boss falls (the first win at the default goal).
      pub win_bonus: f64,
      /// On game over: loss_frac_scale * ln(1+chips)/ln(1+blind_chips).
@@ -270,45 +364,50 @@ index 1ce3e6c..d5fce1e 100644
      /// Per-round score shaping: on blind clear, score_coef * ln(1 + chips
      /// scored this round). Default 0.0 (no effect — backward compatible).
      pub score_coef: f64,
-@@ -86,9 +96,12 @@ impl Default for RewardConfig {
+@@ -86,9 +98,13 @@ impl Default for RewardConfig {
      fn default() -> Self {
          RewardConfig {
              blind_base: 0.15,
 +            blind_scale_with_ante: true,
              boss_extra: 0.10,
 +            ante_clear: 0.0,
++            position_clear: 0.0,
              win_bonus: 2.0,
              loss_frac_scale: 0.1,
 +            loss_fixed: None,
              score_coef: 0.0,
              money_coef: 0.0,
              deck_quality_coef: 0.0,
-@@ -1153,6 +1166,8 @@ pub struct EnvCore {
+@@ -1153,6 +1169,10 @@ pub struct EnvCore {
      /// The goal ante's boss has fallen this episode (the episode's win, whether
      /// or not `endless` kept it running).
      pub goal_reached: bool,
 +    /// Highest boss already paid by ante_clear. Ante-reducing vouchers do not reset it.
 +    pub ante_paid: i32,
++    /// Highest cleared position (Small=1 through ante 8 Boss=24 for a normal run).
++    pub position_paid: i32,
      /// Deepest ante whose boss has been paid by `reward.post_goal_ante` this episode (0 = none).
      pub post_goal_paid: i32,
      /// `auto_order`: order-independent signature of the joker set the macro
-@@ -1237,6 +1252,7 @@ impl EnvCore {
+@@ -1237,6 +1257,8 @@ impl EnvCore {
              goal: None,
              challenge: None,
              goal_reached: false,
 +            ante_paid: 0,
++            position_paid: 0,
              post_goal_paid: 0,
              order_sig: 0,
              order_fp: 0,
-@@ -1367,6 +1383,7 @@ impl EnvCore {
+@@ -1367,6 +1389,8 @@ impl EnvCore {
              None => self.config.goal_ante,
          };
          self.goal_reached = false;
 +        self.ante_paid = 0;
++        self.position_paid = 0;
          self.post_goal_paid = 0;
          self.steps = 0;
          self.done = false;
-@@ -2730,10 +2747,18 @@ impl EnvCore {
+@@ -2730,10 +2754,28 @@ impl EnvCore {
          // that disable Verdant Leaf mid-round).
          if g.state == State::RoundEval && pre_state != State::RoundEval {
              out.blind_cleared = true;
@@ -319,6 +418,16 @@ index 1ce3e6c..d5fce1e 100644
 +                1.0
 +            };
              out.reward += r.blind_base * f;
++            // No payout on SkipBlind. The next actual clear catches up to that position.
++            if r.position_clear != 0.0 && (1..=goal).contains(&pre_ante) {
++                if let Some(kind) = pre_blind_kind {
++                    let position = (pre_ante - 1) * 3 + kind as i32 + 1;
++                    if position > self.position_paid {
++                        out.reward += r.position_clear * (position - self.position_paid) as f64;
++                        self.position_paid = position;
++                    }
++                }
++            }
              if pre_blind_kind == Some(BlindKind::Boss) {
                  out.reward += r.boss_extra * f;
 +                if r.ante_clear != 0.0 && pre_ante <= goal && pre_ante > self.ante_paid {
@@ -328,7 +437,7 @@ index 1ce3e6c..d5fce1e 100644
                  // Depth after the win: a boss at a new deepest ante above the goal, once per ante.
                  if r.post_goal_ante != 0.0 && self.goal_reached && pre_ante > goal && pre_ante > self.post_goal_paid {
                      out.reward += r.post_goal_ante;
-@@ -2787,10 +2812,12 @@ impl EnvCore {
+@@ -2787,10 +2829,12 @@ impl EnvCore {
                  out.terminated = true;
              }
          }
@@ -344,15 +453,22 @@ index 1ce3e6c..d5fce1e 100644
                  // inf one: ln1p_sat saturates both to the same ceiling) must not
                  // read as "nearly cleared" when the score is inf too (inf / inf
 diff --git a/engine-py/src/lib.rs b/engine-py/src/lib.rs
-index 52ac228..2c00cb5 100644
+index 52ac228..b8fa240 100644
 --- a/engine-py/src/lib.rs
 +++ b/engine-py/src/lib.rs
-@@ -245,9 +245,28 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
+@@ -245,9 +245,35 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
              "endless" => cfg.endless = v.extract()?,
              "max_steps" => cfg.max_steps = v.extract()?,
              "reward_blind_base" => cfg.reward.blind_base = v.extract()?,
 +            "reward_blind_scale_with_ante" => cfg.reward.blind_scale_with_ante = v.extract()?,
              "reward_boss_extra" => cfg.reward.boss_extra = v.extract()?,
++            "reward_position_clear" => {
++                let x: f64 = v.extract()?;
++                if !x.is_finite() || x < 0.0 {
++                    return Err(PyValueError::new_err("reward_position_clear must be finite and nonnegative"));
++                }
++                cfg.reward.position_clear = x;
++            }
 +            "reward_ante_clear" => {
 +                let x: f64 = v.extract()?;
 +                if !x.is_finite() {
@@ -376,7 +492,7 @@ index 52ac228..2c00cb5 100644
              "reward_post_goal_ante" => cfg.reward.post_goal_ante = v.extract()?,
              "reward_margin_coef" => cfg.reward.margin_coef = v.extract()?,
              "reward_margin_decades" => cfg.reward.margin_decades = v.extract()?,
-@@ -1076,6 +1095,7 @@ pub struct BalatroState {
+@@ -1076,6 +1102,7 @@ pub struct BalatroState {
      goal: Option<i32>,
      challenge: Option<u8>,
      goal_reached: bool,
@@ -384,7 +500,7 @@ index 52ac228..2c00cb5 100644
      post_goal_paid: i32,
      /// Build goals: the episode's goal and counters.
      bs: crate::build::BuildState,
-@@ -1232,6 +1252,7 @@ impl BalatroEnv {
+@@ -1232,6 +1259,7 @@ impl BalatroEnv {
              goal: self.core.goal,
              challenge: self.core.challenge,
              goal_reached: self.core.goal_reached,
@@ -392,7 +508,7 @@ index 52ac228..2c00cb5 100644
              post_goal_paid: self.core.post_goal_paid,
              bs: self.core.bs.clone(),
          }
-@@ -1251,6 +1272,7 @@ impl BalatroEnv {
+@@ -1251,6 +1279,7 @@ impl BalatroEnv {
          self.core.goal = state.goal;
          self.core.challenge = state.challenge;
          self.core.goal_reached = state.goal_reached;
@@ -400,7 +516,7 @@ index 52ac228..2c00cb5 100644
          self.core.post_goal_paid = state.post_goal_paid;
          self.core.bs = state.bs.clone();
      }
-@@ -2175,6 +2197,22 @@ impl BalatroVecEnv {
+@@ -2175,6 +2204,22 @@ impl BalatroVecEnv {
          self.core.n()
      }
  
@@ -424,10 +540,10 @@ index 52ac228..2c00cb5 100644
      /// probability `prob` (0..1). Pass [] or prob 0 to disable. Seeds are used
      /// verbatim (str) or mapped from int, same as reset().
 diff --git a/engine-py/tests/goal.rs b/engine-py/tests/goal.rs
-index 0e57ac9..c0f367d 100644
+index 0e57ac9..19663e2 100644
 --- a/engine-py/tests/goal.rs
 +++ b/engine-py/tests/goal.rs
-@@ -243,6 +243,58 @@ fn walk(cfg: EnvConfig, seed: u64) -> (EnvCore, Walk) {
+@@ -243,6 +243,126 @@ fn walk(cfg: EnvConfig, seed: u64) -> (EnvCore, Walk) {
      (e, w)
  }
  
@@ -455,6 +571,74 @@ index 0e57ac9..c0f367d 100644
 +        e.reset("NEWGAME");
 +        assert_eq!(e.ante_paid, 0);
 +    }
++}
++
++#[test]
++fn position_progress_pays_only_after_a_clear_and_conserves_the_total() {
++    for (small, big, expected) in [
++        (false, false, vec![0.1, 0.1, 0.1]),
++        (false, true, vec![0.1, 0.2]),
++        (true, false, vec![0.2, 0.1]),
++        (true, true, vec![0.3]),
++    ] {
++        let mut cfg = EnvConfig::default().with_obs_version(5);
++        cfg.deck = 1;
++        cfg.stake = 8;
++        cfg.unlock_mode = UnlockMode::Full;
++        cfg.reward.blind_base = 0.0;
++        cfg.reward.boss_extra = 0.0;
++        cfg.reward.position_clear = 0.1;
++        cfg.reward.win_bonus = 1.0;
++        let mut e = EnvCore::new(cfg);
++        e.reset(&seed_from_int(5));
++        e.game.tag_small = "tag_investment".into();
++        e.game.tag_big = "tag_investment".into();
++        let mut got = Vec::new();
++        let mut total = 0.0;
++        while !e.done {
++            let ante = e.game.ante;
++            let skip = ante == 1 && e.game.state == State::BlindSelect
++                && match e.blind_on_deck() as usize { 0 => small, 1 => big, _ => false };
++            let action = if skip { Action::SkipBlind } else { scripted(&mut e) };
++            let out = e.step(&action).unwrap();
++            if out.blind_cleared && ante == 1 { got.push(out.reward); }
++            if !out.blind_cleared { assert_eq!(out.reward, 0.0); }
++            assert!(!out.truncated);
++            total += out.reward;
++        }
++        assert_eq!(got.len(), expected.len());
++        for (v, want) in got.iter().zip(expected) { assert!((v - want).abs() < 1e-9); }
++        assert!(e.game.won && (total - 3.4).abs() < 1e-9);
++        assert_eq!(e.position_paid, 24);
++        e.reset("NEWGAME");
++        assert_eq!(e.position_paid, 0);
++    }
++}
++
++#[test]
++fn position_revisit_and_failed_skip_pay_no_progress() {
++    let mut cfg = EnvConfig::default().with_obs_version(5);
++    cfg.reward.blind_base = 0.0;
++    cfg.reward.boss_extra = 0.0;
++    cfg.reward.position_clear = 0.1;
++    cfg.reward.loss_fixed = Some(-1.0);
++    let mut e = EnvCore::new(cfg);
++    e.reset("REVISIT");
++    e.position_paid = 3;
++    while e.game.ante == 1 {
++        let a = scripted(&mut e);
++        assert_eq!(e.step(&a).unwrap().reward, 0.0);
++    }
++    e.reset("LOSE");
++    e.game.tag_small = "tag_investment".into();
++    assert_eq!(e.step(&Action::SkipBlind).unwrap().reward, 0.0);
++    assert_eq!(e.step(&Action::SelectBlind).unwrap().reward, 0.0);
++    while !e.done {
++        let out = e.step(&Action::Play(vec![0])).unwrap();
++        assert_eq!(out.reward, if out.terminated { -1.0 } else { 0.0 });
++        assert!(!out.truncated);
++    }
++    assert_eq!(e.position_paid, 0);
 +}
 +
 +#[test]

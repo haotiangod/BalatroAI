@@ -82,10 +82,12 @@ class PairedChoice:
         print(f"{self.completed} pairs evaluated", flush=True)
 
 
-def opening_seeds(first, n, tag):
+def opening_seeds(first, n, tag, panel="DEV"):
     """Select by the visible small-blind tag alone, before any policy action."""
     if not tag:
-        return evalkit.panel_seeds("DEV", n, first)
+        return evalkit.panel_seeds(panel, n, first)
+    if panel != "DEV":
+        raise ValueError("Filtered panels are for development only")
     found = []
     idx = TAGS.index(tag)
     for start in range(first, 100000, 256):
@@ -110,19 +112,20 @@ def main():
     parser.add_argument("--blind", choices=["small", "big"], default="small")
     parser.add_argument("--first", type=int, default=5000)
     parser.add_argument("--n", type=int, default=2048)
+    parser.add_argument("--panel", choices=("DEV", "TST"), default="DEV")
     parser.add_argument("--opening-tag", choices=TAGS)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.n < 1 or args.first < 0 or args.first + args.n > 100000:
-        parser.error("Invalid DEV panel")
-    if args.opening_tag and (args.ante != 1 or args.blind != "small"):
-        parser.error("Tag filtering requires an opening small blind")
+        parser.error("Invalid panel range")
+    if args.opening_tag and (args.ante != 1 or args.blind != "small" or args.panel != "DEV"):
+        parser.error("Tag filtering requires a DEV opening small blind")
     args.out.mkdir(parents=True, exist_ok=False)
     lower_priority()
     torch.set_num_threads(2)
     device = torch.device("cuda")
     policy = evalkit.load_policy(args.model, device, obs_version=5).eval()
-    seeds = opening_seeds(args.first, args.n, args.opening_tag)
+    seeds = opening_seeds(args.first, args.n, args.opening_tag, args.panel)
     probe = PairedChoice(args.ante, int(args.blind == "big"))
     rows, stats = evalkit.run_panel(
         policy, [s for s in seeds for _ in range(2)], device=device, stake=8, unlock="full",
@@ -140,7 +143,7 @@ def main():
     if args.opening_tag and any(r["tag"] != args.opening_tag for r in rows):
         raise ValueError("Wrong tag in filtered panel")
     summary = {tag: summarize(pairs, args.ante) for tag, pairs in groups.items()}
-    data = dict(first=args.first, n=args.n, ante=args.ante, blind=args.blind, stats=stats,
+    data = dict(panel=args.panel, first=args.first, n=args.n, ante=args.ante, blind=args.blind, stats=stats,
                 opening_tag=args.opening_tag, last_seed=seeds[-1], truncated_pairs=truncated,
                 model_sha256=hashlib.sha256(args.model.read_bytes()).hexdigest(), groups=summary)
     (args.out / "summary.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
