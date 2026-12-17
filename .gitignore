@@ -1,0 +1,26 @@
+# Local training artifacts and tools
+runs/
+checkpoints/
+output/
+__pycache__/
+*.py[cod]
+*.pyd
+*.whl
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.safetensors
+*.csv
+*.jsonl
+*.log
+*.zip
+*.jkr
+.env*
+.venv*/
+vendor/
+# Legacy bridge and test-only prototypes, separate from the v1 experiment
+/Mods/
+/balatro_ai/
+/BLUE_GOLD_V0.md
+/*_blue_gold_v0.ps1

@@ -1,0 +1,488 @@
+diff --git a/engine-py/README.md b/engine-py/README.md
+index 76a78f5..348354b 100644
+--- a/engine-py/README.md
++++ b/engine-py/README.md
+@@ -99,8 +99,9 @@ copies the card at the higher hand slot whatever the order. Type 17 `reroll_boss
+ (env revision 5) takes no arguments. Buy row 6 is the voucher. Illegal actions raise `balatro_env.IllegalActionError` — the
+ exported masks should have prevented them.
+ 
+-Config keys: `endless` (keep playing after the ante-8 win; the run then ends only by dying, see "Large numbers"), `max_steps`, `reward_blind_base`, `reward_boss_extra`,
+-`reward_win_bonus`, `reward_loss_frac_scale` (reward v1 per ENV_SPEC: blind
++Config keys: `endless` (keep playing after the ante-8 win; the run then ends only by dying, see "Large numbers"), `max_steps`, `reward_blind_base`, `reward_blind_scale_with_ante` (false disables the ante/goal multiplier on both blind terms), `reward_boss_extra`,
++`reward_ante_clear` (default 0, flat bonus for the first clear of each new highest boss up to the goal, including the final boss),
++`reward_win_bonus`, `reward_loss_frac_scale`, `reward_loss_fixed` (when present, a fixed terminal game-over reward that replaces the fractional term; reward v1 otherwise per ENV_SPEC: blind
+ cleared -> base*ante/win_ante (+boss extra), loss -> log-fraction of the blind
+ requirement, terminal win bonus; no synergy shaping), plus the unlock-set
+ domain-randomization keys `unlock_mode`, `unlock_p_fresh`, `unlock_p_full`
+diff --git a/engine-py/python/evalkit.py b/engine-py/python/evalkit.py
+index 1f8b631..a5f135a 100644
+--- a/engine-py/python/evalkit.py
++++ b/engine-py/python/evalkit.py
+@@ -595,7 +595,7 @@ def main() -> int:
+     ap.add_argument("--guard-moves", type=int, default=2, help="-1 = no guard")
+     ap.add_argument("--threads", type=int, default=6)
+     ap.add_argument("--chunk", type=int, default=512)
+-    ap.add_argument("--amp", default="bf16", choices=["off", "bf16"])
++    ap.add_argument("--amp", default="bf16", choices=["off", "bf16", "fp16"])
+     ap.add_argument("--env-json", default="", help='extra env config, e.g. {"obs_version": 4}')
+     ap.add_argument("--obs-version", type=int, default=0, choices=[0, 3, 4, 5],
+                     help="0 = as the checkpoint was trained; 5 = run it in env revision 5 (a revision-4 "
+@@ -651,7 +651,7 @@ def main() -> int:
+         pol, panel_seeds(args.panel, args.n, args.first), device=device,
+         stake=args.stake, unlock=args.unlock, deck=args.deck or None,
+         greedy=not args.sample, guard_moves=args.guard_moves,
+-        amp_dtype=torch.bfloat16 if args.amp == "bf16" else None,
++        amp_dtype={"bf16": torch.bfloat16, "fp16": torch.float16, "off": None}[args.amp],
+         threads=args.threads, chunk=args.chunk,
+         refuse_stickers=tuple(x for x in args.refuse_stickers.split(",") if x),
+         refuse_min_jokers=args.refuse_min_jokers,
+diff --git a/engine-py/python/graph_update.py b/engine-py/python/graph_update.py
+index d65ac96..e7a2a20 100644
+--- a/engine-py/python/graph_update.py
++++ b/engine-py/python/graph_update.py
+@@ -246,8 +246,11 @@ class PPOUpdater:
+ 
+     def __init__(self, policy, hp: Hparams, amp_dtype, device, graph: str | None = None,
+                  buckets=K_BUCKETS, log=print, share_pool: bool = True, rungs: int = 8,
+-                 ext="auto"):
++                 ext="auto", scaler=None):
+         assert graph in (None, "manual", "callable")
++        if scaler is not None and graph is not None:
++            raise ValueError("gradient scaling requires eager updates")
++        self.scaler = scaler
+         self.policy, self.hp, self.amp_dtype, self.device = policy, hp, amp_dtype, device
+         self.params = [p for p in policy.parameters() if p.requires_grad]
+         self.log = log
+@@ -636,6 +639,8 @@ class PPOUpdater:
+                 e_ = pick_ext(0, m1 - m0) if self.ext_mode == "auto" else None
+                 net.ext = e_ if (e_ is not None and dense[ci] <= e_) else None
+                 loss, st = net(*args)
++                if self.scaler is not None:
++                    loss = self.scaler.scale(loss)
+                 loss.backward()
+                 self.acc.add_(st)
+                 self._tick("eager fwd+bwd")
+diff --git a/engine-py/python/policy.py b/engine-py/python/policy.py
+index 21d8ad3..7d51752 100644
+--- a/engine-py/python/policy.py
++++ b/engine-py/python/policy.py
+@@ -1020,7 +1020,11 @@ class BalatroPolicy(nn.Module):
+ 
+         # attention pooling over present tokens
+         po, pm = pool_src if pool_src is not None else (out, present)
+-        scores = (self.pool_k(po) @ self.pool_q).masked_fill(~pm, NEG_INF)
++        scores = self.pool_k(po) @ self.pool_q
++        # The finite mask sentinel (-1e9) is outside the FP16 range.
++        if scores.dtype == torch.float16:
++            scores = scores.float()
++        scores = scores.masked_fill(~pm, NEG_INF)
+         w = F.softmax(scores, -1).unsqueeze(-1)
+         pooled = (po * w).sum(1)
+         trunk = self.trunk(torch.cat([pooled, out[:, self.L.t_glob]], -1))
+diff --git a/engine-py/python/train_v3.py b/engine-py/python/train_v3.py
+index 415078c..cf181b7 100644
+--- a/engine-py/python/train_v3.py
++++ b/engine-py/python/train_v3.py
+@@ -633,6 +633,8 @@ def build_parser() -> argparse.ArgumentParser:
+     g.add_argument("--resume", default="", help="checkpoint with optimizer state")
+     g.add_argument("--init-model", default="", help="warm-start weights only")
+     g.add_argument("--seed", type=int, default=0)
++    g.add_argument("--env-seed-start", type=int, default=None,
++                   help="start the vector env seed sequence at this index and save its cursor on resume")
+     g.add_argument("--device", default="cuda")
+     g = ap.add_argument_group("env")
+     g.add_argument("--n-envs", type=int, default=512)
+@@ -708,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
+     g.add_argument("--vf-coef", type=float, default=0.5)
+     g.add_argument("--max-grad-norm", type=float, default=0.5)
+     g.add_argument("--target-kl", type=float, default=0.0, help=">0: stop the update when exceeded")
+-    g.add_argument("--amp", default="bf16", choices=["off", "bf16"])
++    g.add_argument("--amp", default="bf16", choices=["off", "bf16", "fp16"])
+     g.add_argument("--no-graph", action="store_true", help="disable CUDA-graph acting")
+     g.add_argument("--grad-checkpoint", action="store_true", help="less VRAM, ~12%% slower update")
+     g.add_argument("--graph-update", action="store_true",
+@@ -866,7 +868,15 @@ def main() -> int:
+     torch.backends.cuda.matmul.allow_tf32 = True
+     torch.backends.cudnn.allow_tf32 = True
+     device = torch.device(args.device)
+-    amp_dtype = torch.bfloat16 if args.amp == "bf16" else None
++    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "off": None}[args.amp]
++    scaler = None
++    if args.amp == "fp16":
++        if device.type != "cuda" or args.graph_update:
++            raise SystemExit("fp16 requires CUDA with eager PPO updates (omit --graph-update)")
++        scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
++    if device.type == "cuda":
++        log(f"gpu: {torch.cuda.get_device_name(device)} amp={args.amp} "
++            f"native_bf16={torch.cuda.is_bf16_supported(including_emulation=False)}")
+     if args.vram_fraction > 0 and device.type == "cuda":
+         torch.cuda.set_per_process_memory_fraction(args.vram_fraction)
+ 
+@@ -932,6 +942,8 @@ def main() -> int:
+         osd = optim.state_dict()
+         osd["state"] = ck["optim"]["state"]
+         optim.load_state_dict(osd)
++        if scaler is not None and "grad_scaler" in ck:
++            scaler.load_state_dict(ck["grad_scaler"])
+         global_step = int(ck.get("global_step", 0))
+         best_score = float(ck.get("best_score", -1.0))
+         log(f"resumed from {args.resume} @ {global_step:,}")
+@@ -1015,8 +1027,18 @@ def main() -> int:
+     vec = be.BalatroVecEnv(N, env_cfg, threads=args.threads)
+     host, arrays = P.alloc_buffers(N)
+     vec.bind_buffers(arrays)
+-    rng = random.Random(int.from_bytes(os.urandom(8), "little"))
+-    vec.reset_arrays([rng.getrandbits(31) for _ in range(N)])
++    stream = ck.get("env_seed_index") if args.resume else None
++    if stream is None and args.env_seed_start is not None:
++        # Older no-curriculum checkpoints consumed at most one index per env step
++        # plus the initial reset. Start fresh episodes after this range.
++        stream = args.env_seed_start + (global_step + N if args.resume else 0)
++    if stream is not None:
++        vec.auto_seed_index = stream
++        vec.reset_arrays()
++        log(f"env seed stream: reset at index {stream:,}")
++    else:
++        rng = random.Random(int.from_bytes(os.urandom(8), "little"))
++        vec.reset_arrays([rng.getrandbits(31) for _ in range(N)])
+     obs_host = P.obs_dict(arrays["obs_f"], arrays["obs_i"])
+ 
+     actor = PackedActor(policy, host, device, amp_dtype, greedy=False,
+@@ -1027,7 +1049,7 @@ def main() -> int:
+         policy, hp, amp_dtype, device,
+         graph=args.graph_mode if args.graph_update else None,
+         buckets=tuple(int(x) for x in args.graph_buckets.split(",")),
+-        rungs=args.graph_rungs, log=log)
++        rungs=args.graph_rungs, log=log, scaler=scaler)
+     log(f"update: {'CUDA graphs (' + args.graph_mode + ')' if updater.active else 'eager'}")
+ 
+     # ---- rollout storage (device, packed) -----------------------------------
+@@ -1115,6 +1137,10 @@ def main() -> int:
+             d["pv_anneal"] = anneal.state()
+         if with_optim:
+             d["optim"] = optim.state_dict()
++            if stream is not None:
++                d["env_seed_index"] = vec.auto_seed_index
++            if scaler is not None:
++                d["grad_scaler"] = scaler.state_dict()
+             d["pool"] = list(pool.pool)
+             if ema is not None:
+                 d["ema"] = [e.detach().clone() for e in ema]
+@@ -1124,6 +1150,12 @@ def main() -> int:
+         os.replace(tmp, run_dir / "checkpoints" / name)
+ 
+     eval_hist: deque[float] = deque(maxlen=3)
++    resource_csv = run_dir / "resources.csv"
++    if not resource_csv.exists():
++        with resource_csv.open("w", newline="") as f:
++            csv.writer(f).writerow(["global_step", "wall_s", "cpu_s", "paused_s",
++                                    "cuda_alloc_peak_mib", "cuda_reserved_peak_mib",
++                                    "grad_scale", "next_seed"])
+     eval_seeds = evalkit.panel_seeds(args.eval_panel, args.eval_n)
+ 
+     eval_stakes = [int(x) for x in args.eval_stakes.split(",") if x.strip()] or [args.stake]
+@@ -1201,6 +1233,7 @@ def main() -> int:
+ 
+         # ---------------- rollout ----------------
+         t_act = t_env = 0.0
++        cpu_start = time.process_time()
+         t_roll0 = time.perf_counter()
+         if sl is not None:
+             sl.begin_rollout()
+@@ -1341,10 +1374,16 @@ def main() -> int:
+                         micro //= 2
+                         clean_updates = 0
+                         log(f"[oom] micro-batch -> {micro}")
++                if scaler is not None:
++                    scaler.unscale_(optim)
+                 if anneal is not None:
+                     anneal.freeze_grad()
+                 torch.nn.utils.clip_grad_norm_(policy.parameters(), args.max_grad_norm)
+-                optim.step()
++                if scaler is None:
++                    optim.step()
++                else:
++                    scaler.step(optim)
++                    scaler.update()
+                 if ema is not None:
+                     ema_n += 1
+                     d_ = min(args.ema_decay, (1.0 + ema_n) / (10.0 + ema_n))
+@@ -1405,6 +1444,15 @@ def main() -> int:
+ 
+         m = stats.means()
+         t_tot = time.perf_counter() - t_roll0
++        cpu_s = time.process_time() - cpu_start
++        with resource_csv.open("a", newline="") as f:
++            csv.writer(f).writerow([
++                global_step, round(t_tot, 5), round(cpu_s, 5), round(paused, 2),
++                torch.cuda.max_memory_allocated(device) // 2**20 if device.type == "cuda" else "",
++                torch.cuda.max_memory_reserved(device) // 2**20 if device.type == "cuda" else "",
++                scaler.get_scale() if scaler is not None else "",
++                vec.auto_seed_index if stream is not None else "",
++            ])
+         sps = total / t_tot
+         log(f"upd {update:5d} | step {global_step:>13,} | sps {sps:7,.0f} (roll {total / t_roll:7,.0f}: "
+             f"act {t_act:.2f}s env {t_env:.2f}s | upd {t_up:.2f}s) | ante {m['ante']:.2f} win {m['win']:.3f} "
+@@ -1428,6 +1476,8 @@ def main() -> int:
+             save("nan_latest.pt")
+             return 2
+ 
++        if scaler is not None and (update == 1 or update % 50 == 0):
++            log(f"[fp16] gradient scale {scaler.get_scale():g}")
+         if global_step - last_eval >= args.eval_every:
+             last_eval = global_step
+             do_eval()
+@@ -1442,6 +1492,9 @@ def main() -> int:
+         do_eval()
+     save("final.pt")
+     save("final_model.pt", with_optim=False, averaged=True)
++    if device.type == "cuda":
++        log(f"peak CUDA allocation {torch.cuda.max_memory_allocated(device) / 2**20:.0f} MiB, "
++            f"reserved {torch.cuda.max_memory_reserved(device) / 2**20:.0f} MiB")
+     log(f"done: {global_step:,} steps in {(time.time() - t_start) / 3600:.2f} h")
+     return 0
+ 
+diff --git a/engine-py/src/core.rs b/engine-py/src/core.rs
+index 1ce3e6c..d5fce1e 100644
+--- a/engine-py/src/core.rs
++++ b/engine-py/src/core.rs
+@@ -39,12 +39,22 @@ pub fn clear_margin(chips: f64, req: f64, decades: f64) -> f64 {
+ pub struct RewardConfig {
+     /// Blind cleared -> blind_base * ante / goal (the goal ante, 8 by default).
+     pub blind_base: f64,
+-    /// Extra on boss blinds -> boss_extra * ante / goal.
++    /// Whether the blind reward is scaled by ante / goal. The legacy default
++    /// is true. False makes `blind_base` an exact per-blind reward.
++    pub blind_scale_with_ante: bool,
++    /// Extra on boss blinds, using the same scale as blind_base.
+     pub boss_extra: f64,
++    /// Flat reward for each new highest ante cleared, up to and including the goal.
++    pub ante_clear: f64,
+     /// Bonus when the goal ante's boss falls (the first win at the default goal).
+     pub win_bonus: f64,
+     /// On game over: loss_frac_scale * ln(1+chips)/ln(1+blind_chips).
+     pub loss_frac_scale: f64,
++    /// Optional fixed terminal penalty on game over. When set, this replaces
++    /// the fractional loss term above. `None` preserves the historical reward
++    /// behaviour. A value of -1.0 gives the first experiment's fixed failure
++    /// penalty.
++    pub loss_fixed: Option<f64>,
+     /// Per-round score shaping: on blind clear, score_coef * ln(1 + chips
+     /// scored this round). Default 0.0 (no effect — backward compatible).
+     pub score_coef: f64,
+@@ -86,9 +96,12 @@ impl Default for RewardConfig {
+     fn default() -> Self {
+         RewardConfig {
+             blind_base: 0.15,
++            blind_scale_with_ante: true,
+             boss_extra: 0.10,
++            ante_clear: 0.0,
+             win_bonus: 2.0,
+             loss_frac_scale: 0.1,
++            loss_fixed: None,
+             score_coef: 0.0,
+             money_coef: 0.0,
+             deck_quality_coef: 0.0,
+@@ -1153,6 +1166,8 @@ pub struct EnvCore {
+     /// The goal ante's boss has fallen this episode (the episode's win, whether
+     /// or not `endless` kept it running).
+     pub goal_reached: bool,
++    /// Highest boss already paid by ante_clear. Ante-reducing vouchers do not reset it.
++    pub ante_paid: i32,
+     /// Deepest ante whose boss has been paid by `reward.post_goal_ante` this episode (0 = none).
+     pub post_goal_paid: i32,
+     /// `auto_order`: order-independent signature of the joker set the macro
+@@ -1237,6 +1252,7 @@ impl EnvCore {
+             goal: None,
+             challenge: None,
+             goal_reached: false,
++            ante_paid: 0,
+             post_goal_paid: 0,
+             order_sig: 0,
+             order_fp: 0,
+@@ -1367,6 +1383,7 @@ impl EnvCore {
+             None => self.config.goal_ante,
+         };
+         self.goal_reached = false;
++        self.ante_paid = 0;
+         self.post_goal_paid = 0;
+         self.steps = 0;
+         self.done = false;
+@@ -2730,10 +2747,18 @@ impl EnvCore {
+         // that disable Verdant Leaf mid-round).
+         if g.state == State::RoundEval && pre_state != State::RoundEval {
+             out.blind_cleared = true;
+-            let f = pre_ante as f64 / goal.max(1) as f64;
++            let f = if r.blind_scale_with_ante {
++                pre_ante as f64 / goal.max(1) as f64
++            } else {
++                1.0
++            };
+             out.reward += r.blind_base * f;
+             if pre_blind_kind == Some(BlindKind::Boss) {
+                 out.reward += r.boss_extra * f;
++                if r.ante_clear != 0.0 && pre_ante <= goal && pre_ante > self.ante_paid {
++                    out.reward += r.ante_clear;
++                    self.ante_paid = pre_ante;
++                }
+                 // Depth after the win: a boss at a new deepest ante above the goal, once per ante.
+                 if r.post_goal_ante != 0.0 && self.goal_reached && pre_ante > goal && pre_ante > self.post_goal_paid {
+                     out.reward += r.post_goal_ante;
+@@ -2787,10 +2812,12 @@ impl EnvCore {
+                 out.terminated = true;
+             }
+         }
+-        // Loss: log-fraction of the blind requirement.
++        // A fixed terminal loss replaces the legacy log-fraction term.
+         if g.state == State::GameOver {
+             out.terminated = true;
+-            if let Some(bl) = &g.blind {
++            if let Some(fixed) = r.loss_fixed {
++                out.reward += fixed;
++            } else if let Some(bl) = &g.blind {
+                 // An unclearable round (a NaN requirement from ante 39, or an
+                 // inf one: ln1p_sat saturates both to the same ceiling) must not
+                 // read as "nearly cleared" when the score is inf too (inf / inf
+diff --git a/engine-py/src/lib.rs b/engine-py/src/lib.rs
+index 52ac228..2c00cb5 100644
+--- a/engine-py/src/lib.rs
++++ b/engine-py/src/lib.rs
+@@ -245,9 +245,28 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
+             "endless" => cfg.endless = v.extract()?,
+             "max_steps" => cfg.max_steps = v.extract()?,
+             "reward_blind_base" => cfg.reward.blind_base = v.extract()?,
++            "reward_blind_scale_with_ante" => cfg.reward.blind_scale_with_ante = v.extract()?,
+             "reward_boss_extra" => cfg.reward.boss_extra = v.extract()?,
++            "reward_ante_clear" => {
++                let x: f64 = v.extract()?;
++                if !x.is_finite() {
++                    return Err(PyValueError::new_err("reward_ante_clear must be finite"));
++                }
++                cfg.reward.ante_clear = x;
++            }
+             "reward_win_bonus" => cfg.reward.win_bonus = v.extract()?,
+             "reward_loss_frac_scale" => cfg.reward.loss_frac_scale = v.extract()?,
++            "reward_loss_fixed" => {
++                cfg.reward.loss_fixed = if v.is_none() {
++                    None
++                } else {
++                    let x: f64 = v.extract()?;
++                    if !x.is_finite() {
++                        return Err(PyValueError::new_err("reward_loss_fixed must be finite"));
++                    }
++                    Some(x)
++                };
++            }
+             "reward_post_goal_ante" => cfg.reward.post_goal_ante = v.extract()?,
+             "reward_margin_coef" => cfg.reward.margin_coef = v.extract()?,
+             "reward_margin_decades" => cfg.reward.margin_decades = v.extract()?,
+@@ -1076,6 +1095,7 @@ pub struct BalatroState {
+     goal: Option<i32>,
+     challenge: Option<u8>,
+     goal_reached: bool,
++    ante_paid: i32,
+     post_goal_paid: i32,
+     /// Build goals: the episode's goal and counters.
+     bs: crate::build::BuildState,
+@@ -1232,6 +1252,7 @@ impl BalatroEnv {
+             goal: self.core.goal,
+             challenge: self.core.challenge,
+             goal_reached: self.core.goal_reached,
++            ante_paid: self.core.ante_paid,
+             post_goal_paid: self.core.post_goal_paid,
+             bs: self.core.bs.clone(),
+         }
+@@ -1251,6 +1272,7 @@ impl BalatroEnv {
+         self.core.goal = state.goal;
+         self.core.challenge = state.challenge;
+         self.core.goal_reached = state.goal_reached;
++        self.core.ante_paid = state.ante_paid;
+         self.core.post_goal_paid = state.post_goal_paid;
+         self.core.bs = state.bs.clone();
+     }
+@@ -2175,6 +2197,22 @@ impl BalatroVecEnv {
+         self.core.n()
+     }
+ 
++    /// Next index in the integer game-seed stream. This is independent of the game's hidden RNG.
++    #[getter]
++    fn auto_seed_index(&self) -> u64 {
++        self.core.auto_seed
++    }
++
++    /// Set before reset to keep independent runs or resumptions on disjoint seed ranges.
++    #[setter]
++    fn set_auto_seed_index(&mut self, index: u64) -> PyResult<()> {
++        if index > i64::MAX as u64 {
++            return Err(PyValueError::new_err("seed index must fit a nonnegative i64"));
++        }
++        self.core.auto_seed = index;
++        Ok(())
++    }
++
+     /// set_curriculum(seeds, prob): over-sample `seeds` on auto-reset with
+     /// probability `prob` (0..1). Pass [] or prob 0 to disable. Seeds are used
+     /// verbatim (str) or mapped from int, same as reset().
+diff --git a/engine-py/tests/goal.rs b/engine-py/tests/goal.rs
+index 0e57ac9..c0f367d 100644
+--- a/engine-py/tests/goal.rs
++++ b/engine-py/tests/goal.rs
+@@ -243,6 +243,58 @@ fn walk(cfg: EnvConfig, seed: u64) -> (EnvCore, Walk) {
+     (e, w)
+ }
+ 
++#[test]
++fn blue_gold_progress_modes_pay_once_and_stack_with_the_win() {
++    for per_ante in [true, false] {
++        let mut cfg = EnvConfig::default().with_obs_version(5);
++        cfg.deck = 1; // b_blue
++        cfg.stake = 8;
++        cfg.unlock_mode = UnlockMode::Full;
++        cfg.reward.blind_scale_with_ante = false;
++        cfg.reward.boss_extra = 0.0;
++        cfg.reward.blind_base = if per_ante { 0.0 } else { 0.1 };
++        cfg.reward.ante_clear = if per_ante { 0.1 } else { 0.0 };
++        cfg.reward.loss_fixed = Some(-1.0);
++        cfg.reward.win_bonus = 1.0;
++        let (mut e, w) = walk(cfg, 5);
++        assert!(e.game.won && e.goal_reached);
++        assert_eq!(w.boss_steps.len(), 8);
++        assert!(w.boss_steps[..7].iter().all(|s| s.2 == 0.1));
++        assert_eq!(w.boss_steps[7].2, 1.1);
++        let expected = if per_ante { 1.8 } else { 3.4 };
++        assert!((w.total - expected).abs() < 1e-9, "{}", w.total);
++        assert_eq!(e.ante_paid, if per_ante { 8 } else { 0 });
++        e.reset("NEWGAME");
++        assert_eq!(e.ante_paid, 0);
++    }
++}
++
++#[test]
++fn repeated_ante_does_not_pay_again_and_loss_is_fixed() {
++    let mut cfg = EnvConfig::default().with_obs_version(5);
++    cfg.reward.blind_base = 0.0;
++    cfg.reward.boss_extra = 0.0;
++    cfg.reward.ante_clear = 0.1;
++    cfg.reward.loss_fixed = Some(-1.0);
++    let mut e = EnvCore::new(cfg);
++    e.reset("REPEAT");
++    e.ante_paid = 1; // same high-water mark as after an ante-reducing voucher
++    while e.game.ante == 1 {
++        let a = scripted(&mut e);
++        let out = e.step(&a).unwrap();
++        assert_eq!(out.reward, 0.0);
++        assert!(!out.terminated && !out.truncated);
++    }
++    e.reset("LOSE");
++    assert_eq!(e.step(&Action::SelectBlind).unwrap().reward, 0.0);
++    while !e.done {
++        let out = e.step(&Action::Play(vec![0])).unwrap();
++        assert_eq!(out.reward, if out.terminated { -1.0 } else { 0.0 });
++        assert!(!out.truncated);
++    }
++    assert!(!e.game.won);
++}
++
+ #[test]
+ fn goal_3_ends_right_after_the_ante_3_boss_with_the_win_bonus() {
+     for seed in [5u64, 6, 7] {
