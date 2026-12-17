@@ -25,7 +25,7 @@ Pop-Location
 
 ```powershell
 $engine = '..\work\Forkei-BalatroAI\engine-py'
-& "$engine\.venv\Scripts\python.exe" -m unittest test_engine test_compare_training
+& "$engine\.venv\Scripts\python.exe" -m unittest test_engine test_compare_training test_evaluate_pair
 Push-Location $engine
 $env:PYO3_PYTHON = (Resolve-Path '.venv\Scripts\python.exe').Path
 $env:Path = "$(& $env:PYO3_PYTHON -c 'import sys;print(sys.base_prefix)');$env:Path"
@@ -43,3 +43,5 @@ Pop-Location
 相对运行目录以 `engine-py` 为基准。每轮保存 `profile.json`、`config.json`、`progress.csv`、`resources.csv`、评估和模型。训练中断后用 `checkpoints/latest.pt` 续跑。不同奖励、精度和实验请分开目录。
 
 [实验设计与复现步骤](BLUE_GOLD_V1.md) 包括从同一权重出发的速度对比、奖励对比和评估方法。
+
+[2026 年 12 月 17 日实验结果](RESULTS_2026-12-17.md) 汇总 501 万步的奖励对照、独立评估、行为统计和本机速度。

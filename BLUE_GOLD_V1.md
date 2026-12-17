@@ -32,6 +32,17 @@ foreach ($amp in 'fp16','bf16') {
 
 ## 查看结果
 
+要在同一组 1,000 局 TST 上同时比较续训前的模型和两组终点，并记录商店行为及牌型，可在仓库根目录执行以下命令。
+
+```powershell
+$engine = '..\work\Forkei-BalatroAI\engine-py'
+& "$engine\.venv\Scripts\python.exe" .\evaluate_pair.py "$engine/runs/blue-gold-v1-prior-5m/checkpoints/latest.pt" "$engine/runs/bg-pair-5m" --n 1000
+```
+
+程序核对起始文件、训练配置、各轮步数及种子序号后，以 FP16 逐个评估模型。输出目录为 `bg-pair-5m-tst-0-1000`，已有结果不会被覆盖。`first_a3_jokers` 表示第三底注首次选择挑战盲注时持有的小丑牌数，未观测到记为 −1。`leave_can_sell` 与 `leave_can_reroll` 是离店时卖牌或刷新动作合法的次数。合法只表示可选择，无法证明当时该做这个动作。
+
+以下命令适合单独复查速度或两组终点。
+
 ```powershell
 $engine = '..\work\Forkei-BalatroAI\engine-py'
 $py = "$engine\.venv\Scripts\python.exe"
