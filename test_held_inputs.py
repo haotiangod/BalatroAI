@@ -49,6 +49,25 @@ def test_three_queens_and_jack_reach_the_policy_features():
             other.restore_state(env.clone_state())
             actual = other.step({"type":2,"cards":[0]})[-1]["last_play"]
             assert (actual["score"],actual["chips"],actual["mult"]) == labels[-1]
+    assert len(rows)==64
+    # Three Queens only. The rightmost Queen now receives both +13 and +20.
+    for steel in itertools.product((False, True), repeat=3):
+        env = be.BalatroEnv(cfg)
+        env.reset(seed=7)
+        env.step({"type":0})
+        cards = [(14, "none", "spades")]
+        for suit,flag in zip(("diamonds","clubs","hearts"),steel,strict=True):
+            cards.append((12,"steel" if flag else "none",suit))
+        env.debug_build(["j_shoot_the_moon","j_mime","j_raised_fist"],cards)
+        m = 1.
+        for flag,bonus in zip(steel,(13,13,33),strict=True):
+            for _ in range(2):
+                m = m*(1.5 if flag else 1.)+bonus
+        obs = env.obs()
+        rows.append({k:np.array(obs[k],copy=True) for k in rows[0]})
+        labels.append((math.floor(16*m),16.,m))
+        result = env.step({"type":2,"cards":[0]})[-1]["last_play"]
+        assert (result["score"],result["chips"],result["mult"])==labels[-1]
     tensors = {key:torch.from_numpy(np.stack([r[key] for r in rows])) for key in rows[0]}
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         model = po.BalatroPolicy(d_model=256,n_layers=4,n_heads=8,d_ff=1024,
@@ -58,4 +77,4 @@ def test_three_queens_and_jack_reach_the_policy_features():
         start = 1+po.N_HAND_TYPES
         observed = play[:,start:start+3].numpy()
     np.testing.assert_allclose(observed, np.log2(1+np.array(labels))/16, atol=1e-6, rtol=0.)
-    assert len(rows)==64
+    assert len(rows)==72

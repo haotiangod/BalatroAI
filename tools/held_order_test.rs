@@ -201,6 +201,76 @@ fn variant(key: &'static str, bits: usize) -> Face {
 }
 
 #[test]
+fn only_three_queens() {
+    // No kicker, no other held card. Keep a record for every ordered pattern.
+    // Changing suits does not move a card's upgrade or seal to another slot.
+    let keys = ["D_Q", "C_Q", "H_Q", "S_Q"];
+    let mut scores = [0.; 64];
+    let mut trials = 0;
+    for (code, result) in scores.iter_mut().enumerate() {
+        let types = [code & 3, (code >> 2) & 3, code >> 4];
+        for &a in &keys {
+            for &b in &keys {
+                for &c in &keys {
+                    if a == b || a == c || b == c {
+                        continue;
+                    }
+                    let q = [
+                        variant(a, types[0]),
+                        variant(b, types[1]),
+                        variant(c, types[2]),
+                    ];
+                    let g = board(&q, None, false);
+                    let score = check(&g, "");
+                    if *result == 0. {
+                        *result = score;
+                        let label: String = types.map(|x| ['O', 'S', 'R', 'T'][x]).iter().collect();
+                        println!("QQQ_ROW,{label},{},{}", expected(&g), score);
+                    }
+                    assert_eq!(score, *result);
+                    trials += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(trials, 1536);
+    // Drag the same three physical cards through a cycle of adjacent swaps.
+    for code in 0..64 {
+        let mut order = [code & 3, (code >> 2) & 3, code >> 4];
+        let mut g = board(
+            &[
+                variant(keys[0], order[0]),
+                variant(keys[1], order[1]),
+                variant(keys[2], order[2]),
+            ],
+            None,
+            false,
+        );
+        let mut ids = [g.hand[1].sort_id, g.hand[2].sort_id, g.hand[3].sort_id];
+        for left in [0, 1, 0, 1, 0, 1] {
+            assert!(g.move_hand_card(left + 2, left + 1));
+            order.swap(left, left + 1);
+            ids.swap(left, left + 1);
+            for i in 0..3 {
+                let card = &g.hand[i + 1];
+                assert_eq!(card.sort_id, ids[i]);
+                assert_eq!(card.enhancement == E::Steel, order[i] & 1 == 1);
+                assert_eq!(card.seal == Some(Seal::Red), order[i] & 2 == 2);
+            }
+            assert_eq!(
+                check(&g, ""),
+                scores[order[0] + 4 * order[1] + 16 * order[2]]
+            );
+        }
+    }
+    // Index bits are ordered from the leftmost card to the rightmost.
+    assert_eq!(
+        [0, 1, 4, 16, 5, 17, 20, 21].map(|i| scores[i]),
+        [1904., 2028., 2548., 3228., 2827., 3507., 4677., 5304.]
+    );
+}
+
+#[test]
 fn extra_queens_and_joker_order() {
     let mut cases = 0;
     for n in 3..=6 {
