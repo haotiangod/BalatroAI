@@ -3,3 +3,5 @@
 *.py text eol=lf
 # The evaluation plan identifies the adapter by its byte digest.
 tools/walter_eval.rs text eol=lf
+tools/walter_draw.rs text eol=lf
+tools/walter_stream.rs text eol=lf
