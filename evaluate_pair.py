@@ -1,5 +1,4 @@
 """Evaluate the common parent and both reward branches on one fresh TST panel."""
-
 import argparse
 from collections import Counter
 import csv
@@ -115,9 +114,9 @@ def main():
         trace = Behavior()
         rows, stats = evalkit.run_panel(
             policy, seeds, device=torch.device("cuda"), stake=8, unlock="full", deck="blue",
-            greedy=True, guard_moves=2, amp_dtype=torch.float16, threads=8, chunk=512,
-            env_extra=dict(obs_version=5, auto_order=True, preview=True,
-                           reward_type_play={"high_card": 0.0}), trace=trace)
+            greedy=True, guard_moves=-1, amp_dtype=torch.float16, threads=8, chunk=512,
+            env_extra=dict(obs_version=5, auto_order=False, auto_card_order=False, preview=True,
+                           ordered_targets=True, move_budget=8, hand_move_budget=8), trace=trace)
         if sorted(r["seed"] for r in rows) != sorted(seeds):
             raise ValueError("Missing or unexpected seeds")
         trace.annotate(rows)

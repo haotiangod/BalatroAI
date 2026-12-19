@@ -21,9 +21,9 @@ param(
     [long]$EnvSeedStart = 0,
     [long]$LrHorizon = 0,
     [switch]$NoPreview,
-    [double]$PvPrior = 32.0,
-    [double]$PvPriorDiscard = 16.0,
-    [int]$PvPriorAnneal = 2000000,
+    [double]$PvPrior = 0.0,
+    [double]$PvPriorDiscard = 0.0,
+    [int]$PvPriorAnneal = 0,
     [string]$RunDir = '',
     [string]$Resume = '',
     [string]$InitModel = ''
@@ -46,6 +46,9 @@ if ($NoPreview) {
     $PvPrior = 0
     $PvPriorDiscard = 0
     $PvPriorAnneal = 0
+}
+if ($PvPrior -ne 0 -or $PvPriorDiscard -ne 0 -or $PvPriorAnneal -ne 0) {
+    throw 'Score priors must be zero. Preview remains available to the policy.'
 }
 if (-not $RunDir) { $RunDir = "runs/blue-gold-v1-$RewardMode" }
 if (-not [IO.Path]::IsPathRooted($RunDir)) { $RunDir = Join-Path $enginePy $RunDir }
@@ -85,7 +88,10 @@ $reward = @{
 $preview = -not $NoPreview
 $envJson = (($reward + @{
     obs_version = 5
-    auto_order = $true
+    auto_order = $false
+    auto_card_order = $false
+    move_budget = 8
+    ordered_targets = $true
     preview = $preview
 }) | ConvertTo-Json -Compress)
 
@@ -95,6 +101,9 @@ $manifestPath = Join-Path $RunDir 'profile.json'
 if (Test-Path -LiteralPath $manifestPath) {
     $old = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
     $oldTemperature = if ($null -eq $old.blind_temperature) { 1.0 } else { $old.blind_temperature }
+    if ($old.engine_env_json.auto_order -ne $false -or $old.engine_env_json.auto_card_order -ne $false) {
+        throw 'Legacy automatic ordering profile. Use a fresh run directory.'
+    }
     if ($old.reward_mode -ne $RewardMode -or $old.engine_env_json.preview -ne $preview -or $oldTemperature -ne $BlindTemperature) {
         throw 'Use a new -RunDir when changing the reward mode, exploration temperature or preview.'
     }

@@ -1,3 +1,5 @@
 * text=auto
 *.patch text eol=lf whitespace=-blank-at-eol
 *.py text eol=lf
+# The evaluation plan identifies the adapter by its byte digest.
+tools/walter_eval.rs text eol=lf

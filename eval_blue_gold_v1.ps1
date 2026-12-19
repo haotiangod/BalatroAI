@@ -25,7 +25,7 @@ if (-not (Test-Path -LiteralPath $python)) {
     throw "Missing $python. Build engine-py first."
 }
 $preview = if ($NoPreview) { 'false' } else { 'true' }
-$envJson = '{"obs_version":5,"auto_order":true,"preview":' + $preview + '}'
+$envJson = '{"obs_version":5,"auto_order":false,"auto_card_order":false,"ordered_targets":true,"move_budget":8,"preview":' + $preview + '}'
 if (Test-Path -LiteralPath $Checkpoint) { $Checkpoint = (Resolve-Path -LiteralPath $Checkpoint).Path }
 $extra = @()
 if ($OutCsv) { $extra += @('--out', $OutCsv) }
