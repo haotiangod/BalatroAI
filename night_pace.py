@@ -116,7 +116,7 @@ class ThermalStop(SystemExit):
 
 
 def stopped(root):
-    return (root/"STOP.txt").exists() or (root/"thermal.flag").exists()
+    return any((root/name).exists() for name in ("STOP", "STOP.txt", "thermal.flag"))
 
 
 def thermal_stop(root, reason):
@@ -222,6 +222,7 @@ class Pace:
         self.cpu_temp=None
         self.cpu_zone=None
         self.cpu_cooling=False
+        self.quiet=os.environ.get("BALATRO_QUIET_START")=="1"
         self.last_cpu_hot=False
         self.fraction=.20
         self.phase="init"
@@ -253,9 +254,12 @@ class Pace:
         self.cpu_temp=cpu_c
         self.cpu_zone=cpu_zone
         cpu_cool_prev=self.cpu_cooling
-        self.cpu_cooling=(cpu_c>=90) or (cpu_cool_prev and cpu_c>82)
+        high, low = (81, 74) if self.quiet else (90, 82)
+        self.cpu_cooling=(cpu_c>=high) or (cpu_cool_prev and cpu_c>low)
         self.last_cpu_hot=cpu_c>=89
         self.fraction=duty(t,self.util,self.power,cpu_c)
+        if self.quiet:
+            self.fraction=min(self.fraction, .05 if cpu_c<75 else .03)
         previous=self.cooling
         self.cooling=t>=60 or (previous and t>54) or self.cpu_cooling
         if self.cooling!=previous or self.cpu_cooling!=cpu_cool_prev:

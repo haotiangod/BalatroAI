@@ -10,13 +10,13 @@
 
 商店可以将合法的直接离店作为对照候选。先保留策略采样动作和另一个模型候选，第三位才考虑离店。已有离店就不重复，平分保留原动作。候选会占用探索预算，须与随机第三位同成本比较。目前只在离线商店对照中使用。主局仍由策略采样，禁止把离店当作异常兜底。
 
-当前优先使用 [Walter 独立自训练](WALTER_NIGHT_2026-12-20.md)，通过 [walter_night.py](walter_night.py) 启动。Forkei 从零训练暂缓，其入口为 [night_train.py](night_train.py)，限步成对比较使用 [family_pilot.py](family_pilot.py)。[常驻约束](AGENTS.md)与[现行交接](HANDOVER.md)优先于所有历史记录。Forkei 新实验从零开始，Walter 保留冻结基座并单独学习。仅同一实验的合规最新检查点可以恢复。禁止从旧档案启动旧代码和权重。
+默认训练使用 [train.py](train.py) 启动本地 Forkei v5 从零自对弈。新目录名必须以 `bg-local-` 开头，`--until` 指定带时区的绝对截止时间，最多八小时，包含资源等待。一次启动，不重试。限步配对比较使用 [family_pilot.py](family_pilot.py)。[常驻约束](AGENTS.md)与[现行交接](HANDOVER.md)优先于历史记录。Walter 夜训和续训入口已停用。
 
-若上游拒绝或未授权后续使用，独立路线按[从零训练自检](ORDER_AND_START_2026-12-20.md)准备。可单独运行 `& $py -B -m pytest -q -s test_independent_start.py`，无需 Walter 权重、推理实现或对局文件。
+运行 `& $py -B -m pytest -q -s test_independent_start.py test_local_night.py test_held_inputs.py` 验证独立启动、时限和留手分数输入。训练不需要 Walter 权重、推理实现或对局文件。参见[留手次序实测](HELD_ORDER_2026-12-20.md)。
 
 ## 当前结果与任务
 
-- [自主决策和评测记录](POLICY_ONLY_2026-12-20.md)列出两种公开掩码、计分辅助与搜索的区分、复核命令和算力预算。独立 Walter 在相同 384 局中分别有 44 和 213 局通关。独立训练已部署，暂不并入 Forkei。
+- [自主决策和评测记录](POLICY_ONLY_2026-12-20.md)列出两种公开掩码、计分辅助与搜索的区分、复核命令和算力预算。历史 Walter 在相同 384 局中分别有 44 和 213 局通关，这些结果不能用作本地从零训练的成绩。
 - [知识清单](KNOWLEDGE.md)按项目列出引擎结算、输入、敏感性和策略掌握证据。[规则页](RULES.md)与[内容核验](CONTENT_2026-12-19.md)解释卡池和全解锁的边界。
 - [摆位核验](JOKER_MOVE_AUDIT_2026-12-19.md)、[分支和外部资料复核](SELF_TRAINING_2026-12-19.md)、[旧配对数据](PAIRED_2026-12-19.md)仅作历史依据。后续跟踪拖动循环、非移动吞吐和同成本通关率。
 

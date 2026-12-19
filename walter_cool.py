@@ -1,9 +1,4 @@
-"""Manually authorized low-duty continuation of one thermally stopped Walter session.
-
-One new output folder, no automatic retries of a thermal stop. The previous
-run, its deadline, failed status, flags and checkpoint are never modified.
-"""
-import argparse
+"""Historical low-duty continuation. The command-line launcher is disabled."""
 import json
 import os
 from pathlib import Path
@@ -135,13 +130,4 @@ def train(root,deadline,resume):
 
 
 if __name__=="__main__":
-    ap=argparse.ArgumentParser(description=__doc__)
-    group=ap.add_mutually_exclusive_group(required=True)
-    group.add_argument("--continue-after-cooling",type=Path)
-    group.add_argument("--run-dir",type=Path)
-    ap.add_argument("--deadline",type=float)
-    ap.add_argument("--resume",action="store_true")
-    args=ap.parse_args()
-    if args.continue_after_cooling:
-        raise SystemExit(launch(args.continue_after_cooling))
-    train(args.run_dir.resolve(),args.deadline,args.resume)
+    raise SystemExit("Walter training is paused. Use train.py for a new independent run.")
