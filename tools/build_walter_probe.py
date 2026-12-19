@@ -11,6 +11,8 @@ else:
 
 
 SOURCE=Path(__file__).with_name("walter_probe.rs")
+ORDER=SOURCE.with_name("walter_order.rs")
+CASES=SOURCE.with_name("walter_order_cases.rs")
 OUT=train.pinned.ROOT/"output"/"walter-probe-bin"
 EXE=OUT/"probe.exe"
 
@@ -22,6 +24,9 @@ def compose():
         raise ValueError("need matching built Walter worker")
     text=files[train.pinned.BIN_SRC].decode("utf8")
     for old,new in [
+        ("let mut stream = Stream::new(args.collect())?;",
+         'if std::env::args().nth(2).as_deref() == Some("order-cases") { return order_cases::run(); }\n'
+         '    let mut stream = Stream::new(args.collect())?;'),
         ("let batch = Batch::new(&stream.lanes, Some(&template))?;",
          "let mut scratch: Option<Batch> = None;\n        let batch = Batch::new(&stream.lanes, Some(&template))?;"),
         (".and_then(|req| branch(&stream, &batch, &req));",
@@ -29,7 +34,9 @@ def compose():
         if text.count(old)!=1:
             raise ValueError("unexpected worker source")
         text=text.replace(old,new)
-    return (text+"\n"+SOURCE.read_text(encoding="utf8")).encode()
+    return (text+"\nmod order {\n"+ORDER.read_text(encoding="utf8")+"\n}\n"
+            +"mod order_cases {\n"+CASES.read_text(encoding="utf8")+"\n}\n"
+            +SOURCE.read_text(encoding="utf8")).encode()
 
 
 def main():

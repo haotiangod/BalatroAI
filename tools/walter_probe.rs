@@ -1,27 +1,4 @@
 // Auxiliary worker only. No code here runs in the overnight simulator.
-fn trial_score(view: &Lane, chosen: &[i32], swap: Option<usize>) -> Option<f64> {
-    if view.g.gs.phase != Phase::SelectingHand || !(1..=5).contains(&chosen.len()) {
-        return None;
-    }
-    let mut game = view.g.clone();
-    if let Some(i) = swap {
-        if i + 1 >= game.gs.areas.jokers().len() {
-            return None;
-        }
-        game.gs.areas.swap(AreaId::Jokers, i, i + 1);
-    }
-    let mut play: Vec<_> = chosen.iter().map(|&n| n as usize).collect();
-    play.sort_unstable();
-    if play.last().copied()? >= game.gs.areas.hand().len() || play.windows(2).any(|p| p[0] == p[1])
-    {
-        return None;
-    }
-    game.set_roll_bound(Some(jackdaw_core::rng::RollBound::Low));
-    game.step(&Action::PlayHand(play)).ok()?;
-    let score = game.gs.sim.last_score?.total;
-    score.is_finite().then_some(score.max(0.0))
-}
-
 fn diagnostic(
     stream: &Stream,
     batch: &Batch,
@@ -46,14 +23,14 @@ fn diagnostic(
             for (i, c) in cmds.iter().enumerate() {
                 b.validate(i, c, false)?;
                 scores.push(if c[1] == 0 {
-                    trial_score(&b.views[i], &c[3..], None)
+                    order::score(&b.views[i], &c[3..])
                 } else {
                     None
                 });
             }
             Ok(json!(scores))
         }
-        Some("joker") | Some("refill") => {
+        Some("order") | Some("refill") => {
             *scratch = None;
             let lane = req["lane"].as_u64().ok_or("missing lane")? as usize;
             let cmd: Vec<i32> =
@@ -63,21 +40,11 @@ fn diagnostic(
             if view.g.gs.phase != Phase::SelectingHand {
                 return Ok(json!({"skip":"hidden or outside play"}));
             }
-            if req["probe"] == "joker" {
+            if req["probe"] == "order" {
                 if cmd[1] != 0 {
                     return Err("need the policy play".into());
                 }
-                let n = view.g.gs.areas.jokers().len().saturating_sub(1);
-                let offset = req["offset"].as_u64().unwrap_or(0) as usize;
-                let alternatives: Vec<_> = (0..n.min(4))
-                    .map(|k| {
-                        let j = (offset % n + k) % n;
-                        json!([j, j + 1, trial_score(view, &cmd[3..], Some(j))])
-                    })
-                    .collect();
-                return Ok(
-                    json!({"current":trial_score(view,&cmd[3..],None),"adjacent":alternatives}),
-                );
+                return order::search(view, &batch.masks[lane], &cmd[3..], req);
             }
             if cmd[1] != 1 {
                 return Err("need the policy discard".into());
@@ -143,7 +110,7 @@ mod probe_tests {
         let before = s.lanes[0].g.gs.clone();
         let b = Batch::new(&s.lanes, Some(&t)).unwrap();
         let mut saved = None;
-        let play = json!({"probe":"joker","lane":0,"command":[-1,0,-1,0]});
+        let play = json!({"probe":"order","axes":[true,false,false],"seed":123,"budget":120,"lane":0,"command":[-1,0,-1,0]});
         let v = diagnostic(&s, &b, &t, &mut saved, &play).unwrap();
         assert!(v["current"].is_number() && v["adjacent"][0][2].is_number());
         let q = json!({"probe":"refill","lane":0,"command":[-1,1,-1,0,2],"seed":99});

@@ -12,6 +12,8 @@
 
 当前优先使用 [Walter 独立自训练](WALTER_NIGHT_2026-12-20.md)，通过 [walter_night.py](walter_night.py) 启动。Forkei 从零训练暂缓，其入口为 [night_train.py](night_train.py)，限步成对比较使用 [family_pilot.py](family_pilot.py)。[常驻约束](AGENTS.md)与[现行交接](HANDOVER.md)优先于所有历史记录。Forkei 新实验从零开始，Walter 保留冻结基座并单独学习。仅同一实验的合规最新检查点可以恢复。禁止从旧档案启动旧代码和权重。
 
+若上游拒绝或未授权后续使用，独立路线按[从零训练自检](ORDER_AND_START_2026-12-20.md)准备。可单独运行 `& $py -B -m pytest -q -s test_independent_start.py`，无需 Walter 权重、推理实现或对局文件。
+
 ## 当前结果与任务
 
 - [自主决策和评测记录](POLICY_ONLY_2026-12-20.md)列出两种公开掩码、计分辅助与搜索的区分、复核命令和算力预算。独立 Walter 在相同 384 局中分别有 44 和 213 局通关。独立训练已部署，暂不并入 Forkei。

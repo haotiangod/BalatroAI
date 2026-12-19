@@ -9,7 +9,7 @@ class Simulator:
 
     def ask(self,request):
         self.sent.append(request)
-        return {"joker":{"current":5,"adjacent":[[0,1,4]]},
+        return {"order":{"current":5,"adjacent":[[0,1,4]]},
                 "refill":{"dims":[1]*5,"obs":[0]*4},
                 "score":[12,None,4,None]}[request["probe"]]
 
@@ -24,6 +24,24 @@ def test_zero_cost_off_and_fixed_original_play():
     assert not sim.sent and r.getstate()==before
     assert observe(sim,cmd,2,r,joker_order=True)["current"]==5
     assert cmd==[-1,0,-1,3,0] and sim.sent[0]["command"]==cmd
+    assert sim.sent[0]["budget"]==120 and sim.sent[0]["axes"]==[True,False,False]
+
+
+def test_order_axes_share_one_budget_and_never_enact_an_exchange():
+    sim=Simulator()
+    cmd=[-1,0,-1,4,1,0]
+    r=random.Random(4)
+    for budget in (1,721,False,3.5):
+        with pytest.raises(ValueError):
+            observe(sim,cmd,0,r,held_order=True,order_budget=budget)
+    assert not sim.sent
+    observe(sim,cmd,0,r,joker_order=True,played_order=True,held_order=True,
+            order_budget=720,details=True)
+    req,=sim.sent
+    assert req["axes"]==[True]*3 and req["budget"]==720 and req["details"]
+    assert req["command"]==cmd==[-1,0,-1,4,1,0] and req["probe"]=="order"
+    assert observe(sim,[-1,1,-1,1],0,r,held_order=True) is None
+    assert len(sim.sent)==1
 
 
 def test_immediate_points_per_decision_preserve_nonplays():
