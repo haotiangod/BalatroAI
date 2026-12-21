@@ -24,3 +24,9 @@ vendor/
 /balatro_ai/
 /BLUE_GOLD_V0.md
 /*_blue_gold_v0.ps1
+
+# Local scratch, test temp, and raw run logs
+/_patch_tmp_*/
+/_pytest_tmp_*/
+*.out
+*.err

@@ -22,6 +22,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
 from pathlib import Path
 import shlex
 import sys
@@ -29,6 +30,60 @@ import sys
 PV_KEYS = ("pv_prior", "pv_prior_discard", "pv_prior_anneal")
 EXTERNAL_LABELS = ("teacher", "teacher_v2", "coach", "demo", "expert_bc")
 TARGETED_TEMPERATURES = ("voucher_temperature", "blind_temperature")
+
+REWARD_ZERO_FIELDS = (
+    "live_progress", "reward_position_clear", "reward_blind_base", "reward_ante_clear",
+    "reward_boss_extra", "score_coef", "money_coef", "deck_quality_coef", "step_penalty",
+    "reward_margin_coef", "reward_post_goal_ante", "reward_loss_frac_scale",
+)
+REWARD_EXACT = {
+    "reward_win_bonus": 1.0,
+    "reward_loss_fixed": -1.0,
+    "reward_margin_decades": 1.0,
+}
+REWARD_CONTRACT_FIELDS = REWARD_ZERO_FIELDS + ("reward_blind_scale_with_ante",) + tuple(REWARD_EXACT)
+
+
+def reward_contract_problems(env, *, require_complete: bool = False) -> list[str]:
+    """Terminal-only reward contract: zero shaping, +1 for the win, -1 for the loss.
+
+    Every reward field that appears must be a finite non-boolean number; all shaping and
+    progress coefficients must be exactly zero, and the three terminal values must be
+    1 / -1 / 1. ``require_complete`` additionally demands all sixteen keys, so the engine
+    can never fall back to the Rust ``RewardConfig::default()`` (which still pays
+    blind_base 0.15, boss_extra 0.10 and win_bonus 2.0).
+    """
+    if not isinstance(env, dict):
+        return ["env config is not an object: %r" % (env,)]
+    v: list[str] = []
+    if require_complete:
+        for key in REWARD_CONTRACT_FIELDS:
+            if key not in env:
+                v.append(f"env {key} missing: the terminal-reward contract must be passed in full")
+    for key in REWARD_CONTRACT_FIELDS:
+        if key not in env:
+            continue
+        value = env[key]
+        if key == "reward_blind_scale_with_ante":
+            if value is not False:
+                v.append(f"env reward_blind_scale_with_ante must be explicitly false (got {value!r})")
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            v.append(f"env {key} must be a finite non-boolean number (got {value!r})")
+            continue
+        if key in REWARD_ZERO_FIELDS:
+            if value != 0:
+                v.append(f"env {key} must be 0: shaping and progress rewards are disabled (got {value!r})")
+        elif value != REWARD_EXACT[key]:
+            v.append(f"env {key} must be {REWARD_EXACT[key]} (got {value!r})")
+    for key, value in env.items():
+        if key in REWARD_CONTRACT_FIELDS or value is None:
+            continue
+        if key.startswith("reward_") or key in (
+                "live_progress", "score_coef", "money_coef", "deck_quality_coef", "step_penalty"):
+            v.append(f"env {key} is not part of the terminal-reward contract")
+    return v
+
 
 
 def audit_preferences(cfg):
@@ -44,8 +99,8 @@ def audit_preferences(cfg):
     return problems
 
 
-def audit_env(env) -> list[str]:
-    """Violations of the no-forced-play rule in one env config dict."""
+def audit_env(env, *, require_complete_rewards: bool = False) -> list[str]:
+    """Violations of the no-forced-play and terminal-reward rules in one env config dict."""
     if not isinstance(env, dict):
         return ["env config is not an object: %r" % (env,)]
     v: list[str] = []
@@ -70,6 +125,15 @@ def audit_env(env) -> list[str]:
     if env.get("ordered_targets") is not True:
         v.append("env ordered_targets must be true (got %r): the policy's Death click order must be honoured"
                  % (env.get("ordered_targets"),))
+    goal = env.get("goal_ante")
+    if goal is not None and (type(goal) is not int or goal != 8):
+        v.append("env goal_ante must be 8: the ante-8 boss ends the run (got %r)" % (goal,))
+    for key in ("goal_ante_mix", "goal_mix"):
+        if env.get(key) is not None:
+            v.append("env %s must be unset: the goal horizon is fixed at ante 8" % key)
+    if env.get("endless") is True:
+        v.append("env endless must be false: the run ends when the ante-8 boss falls")
+    v += reward_contract_problems(env, require_complete=require_complete_rewards)
     return v
 
 
@@ -106,9 +170,11 @@ def audit_argv(argv) -> list[str]:
         v.append("--env-json missing: cannot prove auto_card_order/auto_order are off")
     else:
         try:
-            v += audit_env(json.loads(ej))
+            env_ = json.loads(ej)
         except Exception as e:  # noqa: BLE001
             v.append("--env-json is not valid JSON: %s" % e)
+        else:
+            v += audit_env(env_, require_complete_rewards=True)
     for k in ("--pv-prior", "--pv-prior-discard", "--pv-prior-anneal"):
         try:
             x = float(d.get(k, 0))
@@ -138,7 +204,7 @@ def audit_config(cfg: dict) -> list[str]:
         env = ej or {}
     if not env:
         v.append("config.json has no env_json")
-    v += audit_env(env)
+    v += audit_env(env, require_complete_rewards=True)
     for k in PV_KEYS:
         try:
             x = float(cfg.get(k, 0) or 0)
@@ -260,7 +326,7 @@ def main(argv=None) -> int:
         print("PASS (forced-play source scan)")
         return 0
     if a.env_json:
-        problems = audit_env(json.loads(a.env_json))
+        problems = audit_env(json.loads(a.env_json), require_complete_rewards=True)
     elif a.command:
         problems = audit_argv(shlex.split(a.command))
     elif a.run_dir:

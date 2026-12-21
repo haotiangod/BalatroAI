@@ -149,6 +149,49 @@ class OrderGuardTests(unittest.TestCase):
             bad, _ = audit.scan_sources(root)
             self.assertEqual(len(bad), 4, bad)
 
+    def test_terminal_reward_contract_is_complete_and_terminal_only(self):
+        from voucher_train import ENV
+        self.assertEqual(audit.audit_env(dict(ENV), require_complete_rewards=True), [])
+        self.assertEqual(audit.reward_contract_problems(dict(ENV), require_complete=True), [])
+        for key in audit.REWARD_ZERO_FIELDS:
+            probs = audit.reward_contract_problems(
+                dict(ENV, **{key: 0.05}), require_complete=True)
+            self.assertTrue(any(key in p for p in probs), (key, probs))
+        for key, value in (
+                ("reward_win_bonus", 2.0), ("reward_loss_fixed", -0.5),
+                ("reward_loss_fixed", None), ("reward_margin_decades", 2.0),
+                ("reward_blind_scale_with_ante", True),
+                ("reward_blind_scale_with_ante", None),
+                ("reward_blind_scale_with_ante", 0)):
+            probs = audit.reward_contract_problems(
+                dict(ENV, **{key: value}), require_complete=True)
+            self.assertTrue(any(key in p for p in probs), (key, value, probs))
+        for value in (True, False, None, float("nan"), float("inf"), float("-inf")):
+            probs = audit.reward_contract_problems(
+                dict(ENV, live_progress=value), require_complete=True)
+            self.assertTrue(any("live_progress" in p for p in probs), (value, probs))
+        for key in audit.REWARD_CONTRACT_FIELDS:
+            env = dict(ENV)
+            env.pop(key)
+            probs = audit.reward_contract_problems(env, require_complete=True)
+            self.assertTrue(any("missing" in p and key in p for p in probs), (key, probs))
+        for key in ("reward_unknown", "reward_survival_bonus"):
+            probs = audit.reward_contract_problems(
+                dict(ENV, **{key: 1.0}), require_complete=True)
+            self.assertTrue(any(key in p for p in probs), (key, probs))
+        legacy = dict(move_budget=8, hand_move_budget=8, obs_version=5,
+                      auto_card_order=False, auto_order=False, ordered_targets=True)
+        self.assertEqual(audit.audit_env(legacy), [])
+
+    def test_env_cli_requires_complete_reward_contract(self):
+        import contextlib
+        import io
+        import json
+        from voucher_train import ENV
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(audit.main(["--env-json", json.dumps(dict(ENV))]), 0)
+            self.assertEqual(audit.main(["--env-json", json.dumps({"obs_version": 5})]), 1)
+
     def test_fallback_before_restart_still_fails(self):
         import json
         from voucher_train import ENV

@@ -24,7 +24,7 @@ index 3f76854..cbd7352 100644
  name = "cc"
  version = "1.11.3"
 diff --git a/engine-py/Cargo.toml b/engine-py/Cargo.toml
-index 09f6910..eb73eef 100644
+index 09f6910..d516863 100644
 --- a/engine-py/Cargo.toml
 +++ b/engine-py/Cargo.toml
 @@ -9,7 +9,6 @@ crate-type = ["cdylib", "rlib"]
@@ -35,6 +35,14 @@ index 09f6910..eb73eef 100644
  pyo3 = { version = "0.25", features = ["abi3-py39"] }
  numpy = "0.25"
  rayon = "1.10"
+@@ -18,6 +17,7 @@ rayon = "1.10"
+ mimalloc = { version = "0.1", optional = true, default-features = false }
+ 
+ [features]
++public-aids = []
+ default = ["mimalloc"]
+ mimalloc = ["dep:mimalloc"]
+ # maturin builds with this on (see pyproject.toml); `cargo test` builds
 diff --git a/engine-py/README.md b/engine-py/README.md
 index 76a78f5..2d300c3 100644
 --- a/engine-py/README.md
@@ -1679,7 +1687,7 @@ index 238a96d..e506b4b 100644
      ap.add_argument("--torch-threads", type=int, default=4)
      ap.add_argument("--chunk", type=int, default=512)
 diff --git a/engine-py/python/evalkit.py b/engine-py/python/evalkit.py
-index 1f8b631..a1847aa 100644
+index 1f8b631..56cdc8d 100644
 --- a/engine-py/python/evalkit.py
 +++ b/engine-py/python/evalkit.py
 @@ -1,10 +1,7 @@
@@ -1755,7 +1763,7 @@ index 1f8b631..a1847aa 100644
      sd = {k.removeprefix("_orig_mod."): v for k, v in sd.items()}
      cfg = (ck.get("config") or {}) if isinstance(ck, dict) else {}
      d_model = sd["out_norm.bias"].shape[0]
-@@ -95,67 +93,87 @@ def load_policy(ckpt_path: str, device, obs_version: int | None = None,
+@@ -95,67 +93,96 @@ def load_policy(ckpt_path: str, device, obs_version: int | None = None,
          arch["obs_v4"] = True
      if "DESC_CAT" in sd:                                    # descriptor branch: tables ride in the checkpoint
          arch["desc"] = {"catalog": sd["DESC_CAT"], "blind": sd["DESC_BLIND"]}
@@ -1792,6 +1800,9 @@ index 1f8b631..a1847aa 100644
 +    saved = json.loads(saved) if isinstance(saved, str) else saved
 +    if pol.obs_r5 and (saved.get("hand_move_budget") or saved.get("move_budget", -1) >= 0):
 +        pol.manual_budgets = {k: saved[k] for k in ("hand_move_budget", "move_budget") if k in saved}
++    if pol.obs_r5 and saved.get("public_aids") is True:
++        pol.public_aids = True
++        pol.draw_lookahead = saved.get("draw_lookahead") is True
 +    if pol.obs_r5 and saved.get("observe_last_tarot_planet") is True:
 +        pol.observe_last_tarot_planet = True
      return pol
@@ -1835,6 +1846,10 @@ index 1f8b631..a1847aa 100644
 +
 +
 +def _apply_policy_env_defaults(cfg, policy):
++    if getattr(policy, "public_aids", False) and cfg.get("preview", True):
++        cfg.setdefault("public_aids", True)
++        if cfg["public_aids"]:
++            cfg.setdefault("draw_lookahead", policy.draw_lookahead)
 +    for key, value in getattr(policy, "manual_budgets", {}).items():
 +        cfg.setdefault(key, value)
 +    if getattr(policy, "observe_last_tarot_planet", False):
@@ -1865,6 +1880,8 @@ index 1f8b631..a1847aa 100644
 +    bad = ~valid if active is None else (~valid & active)
 +    if bad.any():
 +        i = int(np.flatnonzero(bad)[0])
++        if not mask[i].any():
++            raise RuntimeError(f"empty action mask in live lane {i}; abort batch")
 +        raise InvalidPolicyAction(i, types[i])
  
  
@@ -1882,7 +1899,7 @@ index 1f8b631..a1847aa 100644
      """Play each seed once. Returns (rows, stats).
  
      rows: one dict per seed: seed, won, final_ante, blinds, steps, moves,
-@@ -166,57 +184,28 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
+@@ -166,57 +193,28 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
            `goal_ante_mix`) every row also carries `goal`, the episode's goal
            ante (appended last; default-goal CSVs keep their old columns).
      stats: action histogram, steps/s, decisions with hand > 8.
@@ -1948,7 +1965,7 @@ index 1f8b631..a1847aa 100644
          cfg["obs_version"] = 5
      rows: list[dict] = []
      # The `goal` column appears only when some episode can have a goal other than 8: a mix, or an
-@@ -224,10 +213,10 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
+@@ -224,10 +222,10 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
      with_goal = bool(cfg.get("goal_ante_mix")) or int(cfg.get("goal_ante") or 8) != 8
      type_hist = np.zeros(N_ACTION_TYPES, dtype=np.int64)
      big_hand = hand_dec = 0
@@ -1961,7 +1978,7 @@ index 1f8b631..a1847aa 100644
      for c0 in range(0, len(seeds), chunk):
          cs = list(seeds[c0:c0 + chunk])
          n = len(cs)
-@@ -235,83 +224,49 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
+@@ -235,83 +233,49 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
          host, arrays = P.alloc_buffers(n)
          vec.bind_buffers(arrays)
          vec.reset_arrays(cs)
@@ -2073,7 +2090,7 @@ index 1f8b631..a1847aa 100644
              ncards = (obs_host["hand"][:, :, C_PRESENT] > 0.5).sum(1)
              is_hand = active & ((a_type == A_PLAY) | (a_type == A_DISCARD))
              hand_dec += int(is_hand.sum())
-@@ -319,18 +274,20 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
+@@ -319,18 +283,20 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
              at = a_type[active]
              type_hist += np.bincount(at[at >= 0], minlength=N_ACTION_TYPES)
              moves += active & (a_type == A_MOVE_J)
@@ -2098,7 +2115,7 @@ index 1f8b631..a1847aa 100644
              blinds += active & (arrays["blind_cleared"] > 0)
              done = (arrays["terminated"] > 0) | (arrays["truncated"] > 0)
              capped = active & ~done & (steps >= step_cap)
-@@ -350,86 +307,36 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
+@@ -350,86 +316,36 @@ def run_panel(policy, seeds, *, device, stake: int = 1, unlock: str = "random",
                         if track_joker_id else {}))
                  if with_goal:
                      row["goal"] = int(arrays["final_goal"][i])
@@ -2203,7 +2220,7 @@ index 1f8b631..a1847aa 100644
  def build_report(rows: list[dict], stats: dict | None = None) -> list[str]:
      """Summary lines of a build-goal evaluation (empty for rows without the build columns): per start
      goal, the win rate, mean ante and the share of plays of the goal's type; the auto choices; the
-@@ -567,18 +474,19 @@ def shop_report(rows: list[dict], name: str) -> str:
+@@ -567,18 +483,19 @@ def shop_report(rows: list[dict], name: str) -> str:
              + " | top hand " + ", ".join(f"{k or '-'} {v / n:.2f}" for k, v in top))
  
  
@@ -2232,7 +2249,7 @@ index 1f8b631..a1847aa 100644
      return extra
  
  
-@@ -592,73 +500,37 @@ def main() -> int:
+@@ -592,73 +509,37 @@ def main() -> int:
      ap.add_argument("--unlock", default="random")
      ap.add_argument("--deck", default="")
      ap.add_argument("--sample", action="store_true")
@@ -2311,7 +2328,7 @@ index 1f8b631..a1847aa 100644
      s = summarize(rows)
      print(f"{Path(args.ckpt).name} {args.panel}[{args.first}:{args.first + args.n}] stake={args.stake} "
            f"unlock={args.unlock} deck={args.deck or 'red'} {'sampled' if args.sample else 'greedy'} "
-@@ -673,8 +545,6 @@ def main() -> int:
+@@ -673,8 +554,6 @@ def main() -> int:
      print(f"  action mix: { {k: round(v, 4) for k, v in st['action_mix'].items()} }")
      print(f"  hand>8 decisions: {st['big_hand_frac']:.4f}   {st['env_steps']:,} env-steps in {st['wall_s']:.0f}s "
            f"({st['sps']:,.0f}/s)")
@@ -4196,7 +4213,7 @@ index 670e97c..2f91571 100644
      a_ptr = np.ascontiguousarray(cols[:, 2])
      a_ntgt = np.ascontiguousarray(cols[:, 3])
 diff --git a/engine-py/python/policy.py b/engine-py/python/policy.py
-index 21d8ad3..2b45152 100644
+index 21d8ad3..b56a230 100644
 --- a/engine-py/python/policy.py
 +++ b/engine-py/python/policy.py
 @@ -10,7 +10,7 @@ log-prob is the sum of the chosen components:
@@ -4227,17 +4244,19 @@ index 21d8ad3..2b45152 100644
  import math
  
  import numpy as np
-@@ -48,6 +47,9 @@ import torch.utils.checkpoint
+@@ -48,6 +47,11 @@ import torch.utils.checkpoint
  
  import balatro_env as be
  
 +if getattr(be, "POLICY_ONLY_ABI", None) != 1:
 +    raise RuntimeError("Rebuild balatro_env with POLICY_ONLY_ABI=1 before running a policy")
++if getattr(be, "STRICT_ACTION_MASKS", False) is not True:
++    raise RuntimeError("Rebuild balatro_env for strict live masks and dealt-pack hand swaps")
 +
  SPEC = be.env_spec()
  
  # --------------------------------------------------------------------------
-@@ -106,10 +108,6 @@ if HAS_R5:
+@@ -106,10 +110,6 @@ if HAS_R5:
  HAS_X5 = "X5" in SPEC
  if HAS_X5:
      X5 = dict(SPEC["X5"])
@@ -4248,7 +4267,7 @@ index 21d8ad3..2b45152 100644
  TYPE_SKIP_HIDDEN = 64    # width of the optional type skip connection (docs/TYPE_SKIP.md)
  J_PRESENT, J_ED = 0, 3
  CO_PRESENT = 0
-@@ -123,9 +121,8 @@ A_REROLL_BOSS = 17                   # env revision 5 (obs_r5 nets only)
+@@ -123,9 +123,8 @@ A_REROLL_BOSS = 17                   # env revision 5 (obs_r5 nets only)
  A_REACH = 18                         # env revision 5: bring a held card into the play window
  N_TYPES_V4 = 17                      # the type head of every net built without obs_r5
  
@@ -4260,12 +4279,69 @@ index 21d8ad3..2b45152 100644
  MODELED_TYPES = np.ones(max(N_TYPES, N_TYPES_V4), dtype=bool)
  MODELED_TYPES[[A_REARRANGE]] = False
  
-@@ -328,6 +325,71 @@ def _masked_categorical(logits: torch.Tensor, mask: torch.Tensor):
+@@ -176,7 +175,10 @@ _EXCL_IDX_NP = _FULL_MASK ^ (1 << np.arange(HAND_WINDOW, dtype=np.int64))  # all
+ GPV_VALID, GPV_BEST, GPV_BEST_TYPE, GPV_LREM, GPV_LPACE = 0, 1, 2, 3, 4
+ N_HAND_TYPES = 12
+ F_PP = 1 + N_HAND_TYPES + 3 + 1 + 3 + 4 + 2      # 26 derived per-play-subset features
+-F_PD = 6                                          # derived per-discard-subset features
++AID_WIDTH = SPEC_V4["sub_play"] - 12
++if (AID_WIDTH, SPEC_V4["g_pv"]) not in ((0, 24), (20, 162)):
++    raise RuntimeError("Unsupported public preview layout")
++F_PD = 6 + AID_WIDTH                                          # derived per-discard-subset features
+ F_HPV = 4                                         # derived per-hand-card features
+ PP_DELTA_BEST = 1 + N_HAND_TYPES + 3              # column of delta_best in f_p
+ PD_KEPT_DELTA = 2                                 # column of kept_delta in f_d
+@@ -328,6 +330,121 @@ def _masked_categorical(logits: torch.Tensor, mask: torch.Tensor):
      return logits.masked_fill(~mask, NEG_INF)
  
  
-+def require_neutral_options(cfg: dict) -> None:
-+    """Validate trainer arguments, environment settings and stored checkpoint options."""
++REWARD_ZERO_FIELDS = (
++    "live_progress", "reward_position_clear", "reward_blind_base", "reward_ante_clear",
++    "reward_boss_extra", "score_coef", "money_coef", "deck_quality_coef", "step_penalty",
++    "reward_margin_coef", "reward_post_goal_ante", "reward_loss_frac_scale",
++)
++REWARD_EXACT = {"reward_win_bonus": 1.0, "reward_loss_fixed": -1.0, "reward_margin_decades": 1.0}
++REWARD_CONTRACT_FIELDS = REWARD_ZERO_FIELDS + ("reward_blind_scale_with_ante",) + tuple(REWARD_EXACT)
++
++
++def _add_reward_problems(cfg: dict, bad: set, require_complete_rewards: bool) -> None:
++    """Terminal-only reward contract, mirroring BalatroAI/policy_audit.py."""
++    if require_complete_rewards:
++        for key in REWARD_CONTRACT_FIELDS:
++            if key not in cfg:
++                bad.add(f"{key} missing")
++    for key in REWARD_CONTRACT_FIELDS:
++        if key not in cfg:
++            continue
++        value = cfg[key]
++        if key == "reward_blind_scale_with_ante":
++            if value is not False:
++                bad.add(key)
++            continue
++        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
++            bad.add(key)
++        elif key in REWARD_ZERO_FIELDS:
++            if value != 0:
++                bad.add(key)
++        elif value != REWARD_EXACT[key]:
++            bad.add(key)
++    for key, value in cfg.items():
++        if key in REWARD_CONTRACT_FIELDS or value is None:
++            continue
++        if key.startswith("reward_") or key in (
++                "live_progress", "score_coef", "money_coef", "deck_quality_coef", "step_penalty"):
++            bad.add(key)
++
++
++def require_neutral_options(cfg: dict, *, require_complete_rewards: bool = False) -> None:
++    """Validate trainer arguments, environment settings and stored checkpoint options.
++
++    The reward contract is terminal-only: every shaping / progress coefficient that
++    appears must be zero, the win / loss / margin values must be 1 / -1 / 1 and
++    `reward_blind_scale_with_ante` must be explicitly false. `require_complete_rewards`
++    (used on the final training env config) also demands all sixteen keys, so the engine
++    cannot fall back to the Rust `RewardConfig::default()`.
++    """
 +    if not isinstance(cfg, dict):
 +        raise ValueError("Policy options must be an object")
 +    bad = {k for k in cfg if k.startswith(("build_goal", "tactician"))}
@@ -4293,13 +4369,18 @@ index 21d8ad3..2b45152 100644
 +            bad.add(k)
 +    if "reward_type_play" in cfg:
 +        bad.add("reward_type_play")
++    # A trainer-argument wrapper stores the environment contract under env_json;
++    # completeness applies to that nested env object, while any reward keys that
++    # do appear at the wrapper level are still validated and rejected if unsafe.
++    env_wrapper = "env_json" in cfg
++    _add_reward_problems(cfg, bad, require_complete_rewards and not env_wrapper)
 +    if bad:
 +        raise ValueError("Policy-only mode refuses: " + ", ".join(sorted(bad)))
-+    if "env_json" in cfg:
++    if env_wrapper:
 +        saved = cfg["env_json"]
 +        if isinstance(saved, str):
 +            saved = json.loads(saved) if saved else {}
-+        require_neutral_options(saved)
++        require_neutral_options(saved, require_complete_rewards=require_complete_rewards)
 +
 +
 +def require_neutral_checkpoint(ck: dict) -> None:
@@ -4332,7 +4413,7 @@ index 21d8ad3..2b45152 100644
  def _sample(logits: torch.Tensor, greedy: bool) -> torch.Tensor:
      if greedy:
          return logits.argmax(-1)
-@@ -377,27 +439,34 @@ class Pointer(nn.Module):
+@@ -377,27 +494,34 @@ class Pointer(nn.Module):
  
  
  class BalatroPolicy(nn.Module):
@@ -4378,7 +4459,7 @@ index 21d8ad3..2b45152 100644
          desc: semantic descriptor tables (docs/DESCRIPTORS.md) as
          {"catalog": [CATALOG + 1, D], "blind": [N_BLINDS + 1, Db]} arrays /
          tensors: what every joker, consumable, voucher, pack and boss DOES, as
-@@ -415,12 +484,6 @@ class BalatroPolicy(nn.Module):
+@@ -415,12 +539,6 @@ class BalatroPolicy(nn.Module):
          function on observations whose revision-5 columns are zero and whose new
          action is masked. A net built without obs_r5 has the 17-wide type head
          it always had and ignores the new arrays and the 18th mask entry.
@@ -4391,7 +4472,7 @@ index 21d8ad3..2b45152 100644
          type_skip: a small MLP from the raw global observation vector (`global`, GLOBAL_LEN floats)
          to the action-type logits, Linear(GLOBAL_LEN, 64) -> ReLU -> Linear(64, n_types), whose
          output is ADDED to `type_head(trunk)` before the masking (docs/TYPE_SKIP.md). Its last layer
-@@ -437,7 +500,10 @@ class BalatroPolicy(nn.Module):
+@@ -437,7 +555,10 @@ class BalatroPolicy(nn.Module):
              assert HAS_R5 and N_TYPES > A_REROLL_BOSS, (
                  "this balatro_env build predates env revision 5 (no g_r5 / reroll_boss)")
          self.n_types = N_TYPES if self.obs_r5 else N_TYPES_V4
@@ -4403,7 +4484,7 @@ index 21d8ad3..2b45152 100644
          # token layout: the base one (revisions 3 / 4) or the revision-5 capacity
          self.L = R5_LAYOUT if self.obs_r5 else BASE_LAYOUT
          self.n_tokens = self.L.n_tokens
-@@ -571,11 +637,6 @@ class BalatroPolicy(nn.Module):
+@@ -571,11 +692,6 @@ class BalatroPolicy(nn.Module):
              self.pv_disc = nn.Sequential(nn.Linear(F_PD, 64), nn.GELU(), zlin(64, d_k))
              self.pv_play_skip = zlin(F_PP, 1, bias=False)
              self.pv_disc_skip = zlin(F_PD, 1, bias=False)
@@ -4415,7 +4496,7 @@ index 21d8ad3..2b45152 100644
              for name, arr in (("SUB_BITS", _SUB_BITS_NP), ("KEPT_IDX", _KEPT_IDX_NP),
                                ("DROP_BIT", _DROP_BIT_NP), ("EXCL_IDX", _EXCL_IDX_NP)):
                  self.register_buffer(name, torch.from_numpy(arr), persistent=False)
-@@ -601,10 +662,6 @@ class BalatroPolicy(nn.Module):
+@@ -601,10 +717,6 @@ class BalatroPolicy(nn.Module):
                  self.type_head.weight[A_REACH].zero_()
                  self.type_head.bias[A_REACH] = 0.0
  
@@ -4426,7 +4507,7 @@ index 21d8ad3..2b45152 100644
          # --- type skip connection: global vector -> action-type logits (additive, zero-init last
          # layer). Registered last, so its parameters come after every other one (an optimizer state
          # or an EMA list saved without the branch keeps its order). docs/TYPE_SKIP.md
-@@ -613,14 +670,22 @@ class BalatroPolicy(nn.Module):
+@@ -613,14 +725,22 @@ class BalatroPolicy(nn.Module):
              self.type_skip = nn.Sequential(nn.Linear(GLOBAL_LEN, TYPE_SKIP_HIDDEN), nn.ReLU(),
                                             zlin(TYPE_SKIP_HIDDEN, self.n_types))
  
@@ -4451,7 +4532,7 @@ index 21d8ad3..2b45152 100644
          # constants for the static (sync-free) path; non-persistent so the
          # state_dict (and every existing checkpoint) is unchanged.
          self.register_buffer(
-@@ -628,9 +693,6 @@ class BalatroPolicy(nn.Module):
+@@ -628,9 +748,6 @@ class BalatroPolicy(nn.Module):
              persistent=False)
          self.register_buffer(
              "PTR_HEAD", torch.from_numpy(_PTR_HEAD_NP[:self.n_types].copy()), persistent=False)
@@ -4461,7 +4542,7 @@ index 21d8ad3..2b45152 100644
          self.register_buffer(
              "AR_HAND", torch.arange(self.L.n_hand).unsqueeze(0), persistent=False)
          self.register_buffer(
-@@ -802,10 +864,6 @@ class BalatroPolicy(nn.Module):
+@@ -802,10 +919,6 @@ class BalatroPolicy(nn.Module):
              t_shop = t_shop + self.r5_shop_card(sc) + self.r5_shop_aux(card_emb(sc))
              t_glob = t_glob + self.r5_glob(obs["g_r5"].float()).unsqueeze(1)
              t_glob = t_glob + self.r5_x5g(obs["x5_g"].float()).unsqueeze(1)
@@ -4472,7 +4553,16 @@ index 21d8ad3..2b45152 100644
  
          toks = torch.cat([t_hand, t_jok, t_cons, t_shop, t_pack, t_glob], 1)
          toks = toks + self.pos_emb.weight.unsqueeze(0)
-@@ -1020,7 +1078,11 @@ class BalatroPolicy(nn.Module):
+@@ -879,6 +992,8 @@ class BalatroPolicy(nn.Module):
+             self.SUB_K5[:rows].unsqueeze(0).expand(B, -1),
+         ], -1)
+ 
++        if AID_WIDTH:
++            f_d = torch.cat((f_d, sp[..., 12:]), -1)
+         in_best = self.SUBF[best_idx] * anyf.unsqueeze(-1)          # (B,W) (best_idx < rows)
+         card_loss = (4.0 * (best_l.unsqueeze(-1) - g[:, self.EXCL_IDX])).clamp(0.0, 1.0) \
+             * anyf.unsqueeze(-1)
+@@ -1020,7 +1135,11 @@ class BalatroPolicy(nn.Module):
  
          # attention pooling over present tokens
          po, pm = pool_src if pool_src is not None else (out, present)
@@ -4485,7 +4575,7 @@ index 21d8ad3..2b45152 100644
          w = F.softmax(scores, -1).unsqueeze(-1)
          pooled = (po * w).sum(1)
          trunk = self.trunk(torch.cat([pooled, out[:, self.L.t_glob]], -1))
-@@ -1045,9 +1107,6 @@ class BalatroPolicy(nn.Module):
+@@ -1045,9 +1164,6 @@ class BalatroPolicy(nn.Module):
          sb = masks["select_bounds"]                             # (B,2,2)
          play = ok & (sizes >= sb[:, 0, 0:1]) & (sizes <= sb[:, 0, 1:2])
          disc = ok & (sizes >= sb[:, 1, 0:1]) & (sizes <= sb[:, 1, 1:2])
@@ -4495,7 +4585,7 @@ index 21d8ad3..2b45152 100644
          return play, disc
  
      def _aura_ok(self, hand):
-@@ -1209,24 +1268,20 @@ class BalatroPolicy(nn.Module):
+@@ -1209,24 +1325,20 @@ class BalatroPolicy(nn.Module):
          play_m, disc_m = self._subset_masks(masks)
          type_m = self._type_mask(masks, play_m, disc_m)
          valid = type_m.any(-1)
@@ -4526,7 +4616,7 @@ index 21d8ad3..2b45152 100644
          lp_type, ent_type = _logp_ent(type_logits, a_type)
          logp = lp_type
          entropy = ent_type
-@@ -1387,9 +1442,6 @@ class BalatroPolicy(nn.Module):
+@@ -1387,9 +1499,6 @@ class BalatroPolicy(nn.Module):
          sb = masks["select_bounds"]
          play = ok & (sizes >= sb[:, 0, 0:1]) & (sizes <= sb[:, 0, 1:2])
          disc = ok & (sizes >= sb[:, 1, 0:1]) & (sizes <= sb[:, 1, 1:2])
@@ -4536,7 +4626,7 @@ index 21d8ad3..2b45152 100644
          return play, disc
  
      def _pv_branch(self, f_p, f_d, is_play):
-@@ -1477,6 +1529,11 @@ class BalatroPolicy(nn.Module):
+@@ -1477,6 +1586,11 @@ class BalatroPolicy(nn.Module):
          """All heads, fp32. out (B,N_TOKENS,d), trunk (B,d_trunk) float32."""
          B = trunk.shape[0]
          value = self.value_head(trunk).squeeze(-1)
@@ -4548,7 +4638,7 @@ index 21d8ad3..2b45152 100644
          # ONE split of the token axis instead of ~17 overlapping slices of `out`:
          # the backward of every slice materialises a full (B,45,d) zero tensor
          # and adds it (~9% of the update's GPU time); split's backward is a
-@@ -1498,7 +1555,6 @@ class BalatroPolicy(nn.Module):
+@@ -1498,7 +1612,6 @@ class BalatroPolicy(nn.Module):
          tm[:, A_PLAY] &= play_m.any(-1)
          tm[:, A_DISCARD] &= disc_m.any(-1)
          valid = tm.any(-1)
@@ -4556,7 +4646,7 @@ index 21d8ad3..2b45152 100644
  
          # ---- stage 1: action type ---------------------------------------
          type_raw = self.type_head(trunk)
-@@ -1506,13 +1562,16 @@ class BalatroPolicy(nn.Module):
+@@ -1506,13 +1619,16 @@ class BalatroPolicy(nn.Module):
              # the type skip connection (docs/TYPE_SKIP.md): fp32 like every head here (autocast is
              # off in this function); its zero-initialised last layer adds exactly 0
              type_raw = type_raw + self.type_skip(obs["global"].float())
@@ -4575,7 +4665,7 @@ index 21d8ad3..2b45152 100644
          lp_type, ent_type = _logp_ent_static(type_logits, a_type)
          logp, entropy = lp_type, ent_type
  
-@@ -1668,10 +1727,13 @@ class BalatroPolicy(nn.Module):
+@@ -1668,10 +1784,13 @@ class BalatroPolicy(nn.Module):
          if self.obs_r5:
              # the reach action: two picks (outside card, window card) on the same head
              is_reach = a_type == A_REACH
@@ -4593,7 +4683,7 @@ index 21d8ad3..2b45152 100644
              reach = (is_reach, masks["card_forced_mask"])
          d = out.shape[-1]
          src = torch.where(
-@@ -1684,7 +1746,7 @@ class BalatroPolicy(nn.Module):
+@@ -1684,7 +1803,7 @@ class BalatroPolicy(nn.Module):
              # a reach row has no pack and no consumable: its context is the learned reach vector ALONE.
              # (Adding it to the pack-slot-0 token made the log-prob depend on the K bucket: under token
              # compaction an absent token is exactly 0, in the dense K=93 path it is whatever attention left.)
@@ -4602,7 +4692,7 @@ index 21d8ad3..2b45152 100644
          given = actions["a_tgt"] if actions is not None else None
          tgt, cnt, lp_g, en_g = self._tgt_scan(
              trunk, g_hand, hand, src, lo, hi, is_aura, need, given, greedy, reach=reach)
-@@ -1697,12 +1759,29 @@ class BalatroPolicy(nn.Module):
+@@ -1697,12 +1816,29 @@ class BalatroPolicy(nn.Module):
                              to_pick.unsqueeze(-1), tgt)
          a_ntgt = torch.where(is_move, torch.ones_like(cnt), cnt)
  
@@ -4633,7 +4723,7 @@ index 21d8ad3..2b45152 100644
  
      def forward(self, obs, masks, actions=None, greedy=False, k_tokens=None):
          """actions None -> sample (or greedy); else evaluate stored actions.
-@@ -1919,8 +1998,7 @@ def actions_to_dicts(a_type, a_sub, a_ptr, a_tgt, a_ntgt,
+@@ -1919,8 +2055,7 @@ def actions_to_dicts(a_type, a_sub, a_ptr, a_tgt, a_ntgt,
      cons_ids (B, MAX_CONS) / pack_ids (B, MAX_PACK): catalog ids from the obs
      (to keep The Death's click order; every other target set is sent sorted
      ascending -- the engine's own legal_actions enumeration order).
@@ -4643,7 +4733,7 @@ index 21d8ad3..2b45152 100644
  
      Every hand index in the dicts (``cards`` / ``targets``) is a WINDOW slot,
      what the hand tokens and ``a_sub`` use; the dicts carry ``"slots":
-@@ -1932,9 +2010,10 @@ def actions_to_dicts(a_type, a_sub, a_ptr, a_tgt, a_ntgt,
+@@ -1932,9 +2067,10 @@ def actions_to_dicts(a_type, a_sub, a_ptr, a_tgt, a_ntgt,
      out: list[dict] = []
      for i in range(len(a_type)):
          t = int(a_type[i])
@@ -4657,7 +4747,7 @@ index 21d8ad3..2b45152 100644
          if t in (A_PLAY, A_DISCARD):
              out.append({"type": t, "cards": list(SUBSETS[int(a_sub[i])]),
                          "slots": "window"})
-@@ -1944,9 +2023,8 @@ def actions_to_dicts(a_type, a_sub, a_ptr, a_tgt, a_ntgt,
+@@ -1944,9 +2080,8 @@ def actions_to_dicts(a_type, a_sub, a_ptr, a_tgt, a_ntgt,
              # from -> to (Rust Action::MoveJoker(from, to)); to stored in a_tgt[0]
              out.append({"type": t, "index": int(a_ptr[i]),
                          "to": int(a_tgt[i][0])})
@@ -8991,10 +9081,10 @@ index 2fedc57..9bbb876 100644
  
 diff --git a/engine-py/python/tests/test_policy_control.py b/engine-py/python/tests/test_policy_control.py
 new file mode 100644
-index 0000000..bbdd99a
+index 0000000..313689f
 --- /dev/null
 +++ b/engine-py/python/tests/test_policy_control.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,262 @@
 +import json
 +import sys
 +from pathlib import Path
@@ -9080,6 +9170,15 @@ index 0000000..bbdd99a
 +        with pytest.raises(RuntimeError):
 +            evalkit.require_policy_actions(np.array([t, 0]), masks)
 +    evalkit.require_policy_actions(np.array([-1, 0]), masks, np.array([False, True]))
++
++
++def test_empty_mask_is_fatal_only_on_live_lanes():
++    masks = np.array([[False, True], [False, False]])
++    types = np.array([1, -1])
++    for active in (None, np.array([True, True])):
++        with pytest.raises(RuntimeError, match="empty action mask in live lane 1"):
++            evalkit.require_policy_actions(types, masks, active)
++    evalkit.require_policy_actions(types, masks, np.array([True, False]))
 +
 +
 +def test_moves_count_episodes_once_with_lane_reuse():
@@ -9174,6 +9273,80 @@ index 0000000..bbdd99a
 +        torch.save(ck, path)
 +        with pytest.raises(ValueError, match="policy_only_abi"):
 +            evalkit.load_policy(path, "cpu")
++
++def _safe_reward_env():
++    return {
++        "live_progress": 0.0,
++        "reward_position_clear": 0.0,
++        "reward_blind_base": 0.0,
++        "reward_ante_clear": 0.0,
++        "reward_boss_extra": 0.0,
++        "score_coef": 0.0,
++        "money_coef": 0.0,
++        "deck_quality_coef": 0.0,
++        "step_penalty": 0.0,
++        "reward_margin_coef": 0.0,
++        "reward_post_goal_ante": 0.0,
++        "reward_loss_frac_scale": 0.0,
++        "reward_blind_scale_with_ante": False,
++        "reward_win_bonus": 1.0,
++        "reward_loss_fixed": -1.0,
++        "reward_margin_decades": 1.0,
++        "obs_version": 5,
++        "auto_card_order": False,
++        "auto_order": False,
++        "ordered_targets": True,
++        "move_budget": 8,
++        "hand_move_budget": 8,
++    }
++
++
++def test_policy_options_enforce_terminal_reward_contract():
++    import policy
++    env = _safe_reward_env()
++    policy.require_neutral_options(env, require_complete_rewards=True)
++    policy.require_neutral_options({"env_json": json.dumps(env)}, require_complete_rewards=True)
++    for key in policy.REWARD_ZERO_FIELDS:
++        cfg = dict(env, **{key: 0.05})
++        with pytest.raises(ValueError, match=key):
++            policy.require_neutral_options(cfg, require_complete_rewards=True)
++    for key, value in (
++            ("reward_win_bonus", 2.0),
++            ("reward_loss_fixed", -0.5),
++            ("reward_loss_fixed", None),
++            ("reward_margin_decades", 2.0),
++            ("reward_blind_scale_with_ante", True),
++            ("reward_blind_scale_with_ante", None),
++            ("reward_blind_scale_with_ante", 0)):
++        with pytest.raises(ValueError, match=key):
++            policy.require_neutral_options(dict(env, **{key: value}),
++                                           require_complete_rewards=True)
++    for value in (True, False, None, float("nan"), float("inf"), float("-inf")):
++        with pytest.raises(ValueError, match="live_progress"):
++            policy.require_neutral_options(dict(env, live_progress=value),
++                                           require_complete_rewards=True)
++    for key in policy.REWARD_CONTRACT_FIELDS:
++        cfg = dict(env)
++        cfg.pop(key)
++        with pytest.raises(ValueError, match=key):
++            policy.require_neutral_options(cfg, require_complete_rewards=True)
++    with pytest.raises(ValueError, match="reward_unknown"):
++        policy.require_neutral_options(dict(env, reward_unknown=1.0),
++                                       require_complete_rewards=True)
++
++
++def test_legacy_minimal_checkpoint_remains_compatible_but_incomplete_contract_fails():
++    import policy
++    old_env = {"hand_move_budget": 8, "obs_version": 5}
++    policy.require_neutral_options(old_env)
++    policy.require_neutral_options({"env_json": json.dumps(old_env)})
++    legacy = {
++        "config": {"policy_only_abi": 1, "env_json": json.dumps(old_env)},
++        "model": {},
++    }
++    policy.require_neutral_checkpoint(legacy)
++    with pytest.raises(ValueError, match="missing"):
++        policy.require_neutral_options(old_env, require_complete_rewards=True)
 diff --git a/engine-py/python/tests/test_policy_desc.py b/engine-py/python/tests/test_policy_desc.py
 index aad2b3c..37da57e 100644
 --- a/engine-py/python/tests/test_policy_desc.py
@@ -12032,7 +12205,7 @@ index c639e50..77901ac 100644
          if global_step - last_eval >= args.eval_every:
              last_eval = global_step
 diff --git a/engine-py/python/train_v3.py b/engine-py/python/train_v3.py
-index 415078c..f19a3a2 100644
+index 415078c..a4189ba 100644
 --- a/engine-py/python/train_v3.py
 +++ b/engine-py/python/train_v3.py
 @@ -11,7 +11,7 @@ What changed vs train_v2.py (measured in the development log):
@@ -12061,7 +12234,26 @@ index 415078c..f19a3a2 100644
      IP_TGT, IP_TYPE, IP_VALID, K_BUCKETS, MAX_TGT, N_TOKENS, count_params,
      needy_count_np, pick_ext, pick_k, token_counts_np,
  )
-@@ -270,6 +274,7 @@ class PackedActor:
+@@ -174,6 +178,18 @@ from resguard import (  # noqa: E402
+ 
+ PACKED_KEYS = ("obs_f", "obs_i", "mask_b", "mask_i")
+ 
++# Terminal-only reward contract (2026-12-21): every shaping / progress coefficient is
++# sent explicitly as zero so the engine cannot fall back to RewardConfig::default();
++# only a win (+1) or a loss (-1) pays. Mirrors BalatroAI/policy_audit.py.
++SAFE_REWARD = {
++    "live_progress": 0, "reward_position_clear": 0, "reward_blind_base": 0,
++    "reward_ante_clear": 0, "reward_boss_extra": 0, "score_coef": 0, "money_coef": 0,
++    "deck_quality_coef": 0, "step_penalty": 0, "reward_margin_coef": 0,
++    "reward_post_goal_ante": 0, "reward_loss_frac_scale": 0,
++    "reward_blind_scale_with_ante": False, "reward_win_bonus": 1.0,
++    "reward_loss_fixed": -1.0, "reward_margin_decades": 1.0,
++}
++
+ 
+ def explain_guard_row(policy, actor, i, run_dir, global_step, t, log):
+     """A guard event (the policy chose an action type its own mask forbids): run the policy once more,
+@@ -270,6 +286,7 @@ class PackedActor:
          self.ext = pick_ext(0, host["obs_f"].shape[0])
          self.graphs: dict[int, tuple] = {}
          self.dense_graphs: dict[int, tuple] = {}
@@ -12069,7 +12261,7 @@ index 415078c..f19a3a2 100644
          self.n_dense_steps = 0
          if self.use_graph:
              self.load()
-@@ -279,6 +284,7 @@ class PackedActor:
+@@ -279,6 +296,7 @@ class PackedActor:
                  self.graphs[k] = self._capture(k)
  
      def load(self):
@@ -12077,7 +12269,7 @@ index 415078c..f19a3a2 100644
          for k in PACKED_KEYS:
              self.dev[k].copy_(self.host[k], non_blocking=True)
  
-@@ -317,14 +323,27 @@ class PackedActor:
+@@ -317,14 +335,27 @@ class PackedActor:
                      self.dense_graphs[k] = self._capture(k, None)
                  g, ip, fp = self.dense_graphs[k]
                  g.replay()
@@ -12105,7 +12297,7 @@ index 415078c..f19a3a2 100644
  
  # --------------------------------------------------------------------------
  # bookkeeping
-@@ -332,11 +351,7 @@ class PackedActor:
+@@ -332,11 +363,7 @@ class PackedActor:
  
  # Env keys that shape TRAINING only: the periodic eval strips them, so it runs on the
  # plain fixed-stake / fixed-deck / fixed-goal panel (a fixed `goal_ante` stays).
@@ -12118,7 +12310,7 @@ index 415078c..f19a3a2 100644
  
  
  def goal_reached(arrays, i) -> bool:
-@@ -352,38 +367,10 @@ def restart_of(arrays, i) -> int:
+@@ -352,38 +379,10 @@ def restart_of(arrays, i) -> int:
      return int(arrays["final_restart"][i]) if "final_restart" in arrays else 0
  
  
@@ -12159,7 +12351,7 @@ index 415078c..f19a3a2 100644
          self.blinds = np.zeros(n, dtype=np.int64)
          self.rets = np.zeros(n, dtype=np.float64)
          self.lens = np.zeros(n, dtype=np.int64)
-@@ -394,34 +381,20 @@ class EpisodeStats:
+@@ -394,34 +393,20 @@ class EpisodeStats:
          self.rq: deque = deque(maxlen=maxlen)
          self.kind: deque = deque(maxlen=4 * maxlen)
          self.n_restarts = 0
@@ -12196,7 +12388,7 @@ index 415078c..f19a3a2 100644
                  self.n_episodes += 1
                  self.kind.append(0)
                  self.q["ante"].append(int(arrays["final_ante"][i]))
-@@ -435,69 +408,10 @@ class EpisodeStats:
+@@ -435,69 +420,10 @@ class EpisodeStats:
              self.lens[i] = 0
          return done
  
@@ -12266,7 +12458,7 @@ index 415078c..f19a3a2 100644
  def goal_line(hist) -> str:
      """`[goals]` log line: per goal ante G, the share of the latest episodes, the rate at which
      the boss of ante G fell and the mean final ante."""
-@@ -538,66 +452,6 @@ def restart_lines(stats: EpisodeStats, wall: dict | None, rows: tuple | None) ->
+@@ -538,66 +464,6 @@ def restart_lines(stats: EpisodeStats, wall: dict | None, rows: tuple | None) ->
      return out
  
  
@@ -12333,7 +12525,7 @@ index 415078c..f19a3a2 100644
  class SeedPool:
      """Hard-seed replay (the run5 recipe): seeds of recently LOST episodes are
      re-served on a fraction of auto-resets. Eval panels never enter (their
-@@ -633,6 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -633,6 +499,8 @@ def build_parser() -> argparse.ArgumentParser:
      g.add_argument("--resume", default="", help="checkpoint with optimizer state")
      g.add_argument("--init-model", default="", help="warm-start weights only")
      g.add_argument("--seed", type=int, default=0)
@@ -12342,7 +12534,7 @@ index 415078c..f19a3a2 100644
      g.add_argument("--device", default="cuda")
      g = ap.add_argument_group("env")
      g.add_argument("--n-envs", type=int, default=512)
-@@ -650,7 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -650,7 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "unlock sampling, a boss-reroll action, the post-boss shop's next boss and "
                          "tags, Orbital / shop-card / To Do / Hiker / discard-pile information, "
                          "the Psychic and Aura masks of the real game; the reach action over every hand "
@@ -12351,7 +12543,7 @@ index 415078c..f19a3a2 100644
                          "Death's click order); the net gets the r5 branches, the 93-slot token "
                          "layout and 19 action types")
      g.add_argument("--no-preview", action="store_true",
-@@ -662,16 +518,13 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -662,16 +530,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "\"antes\": [4, 7], \"take\": 0.25, \"cap\": 4096, \"resample\": true}}: a share of "
                          "auto-resets restarts from the net's own states at the first blind of those antes, the "
                          "hidden future redrawn; restarted episodes are logged apart ([restarts] lines) and never "
@@ -12371,7 +12563,7 @@ index 415078c..f19a3a2 100644
      g.add_argument("--type-skip", action="store_true",
                     help="give the net the type skip connection (docs/TYPE_SKIP.md): a small MLP from the "
                          "global observation vector added to the action-type logits, last layer zero-"
-@@ -683,16 +536,10 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -683,16 +548,10 @@ def build_parser() -> argparse.ArgumentParser:
      g.add_argument("--n-heads", type=int, default=8)
      g.add_argument("--d-ff", type=int, default=1024)
      g.add_argument("--d-trunk", type=int, default=1024)
@@ -12392,7 +12584,7 @@ index 415078c..f19a3a2 100644
      g = ap.add_argument_group("ppo")
      g.add_argument("--batch", type=int, default=8192, help="effective minibatch (one optimizer step)")
      g.add_argument("--micro-batch", type=int, default=2048, help="max samples per backward pass")
-@@ -708,7 +555,7 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -708,7 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
      g.add_argument("--vf-coef", type=float, default=0.5)
      g.add_argument("--max-grad-norm", type=float, default=0.5)
      g.add_argument("--target-kl", type=float, default=0.0, help=">0: stop the update when exceeded")
@@ -12401,7 +12593,7 @@ index 415078c..f19a3a2 100644
      g.add_argument("--no-graph", action="store_true", help="disable CUDA-graph acting")
      g.add_argument("--grad-checkpoint", action="store_true", help="less VRAM, ~12%% slower update")
      g.add_argument("--graph-update", action="store_true",
-@@ -731,36 +578,29 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -731,36 +590,29 @@ def build_parser() -> argparse.ArgumentParser:
      g.add_argument("--curr-ante-thresh", type=int, default=8)
      g.add_argument("--curr-refresh", type=int, default=20, help="updates between pool refreshes")
      g.add_argument("--curr-min", type=int, default=50)
@@ -12456,7 +12648,7 @@ index 415078c..f19a3a2 100644
      g.add_argument("--eval-stakes", default="",
                     help="comma list of stakes to evaluate at (default: --stake); each is a "
                          "fixed-stake panel on --deck, whatever stake_mix / deck_mix training uses")
-@@ -796,22 +636,20 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -796,22 +648,20 @@ def build_parser() -> argparse.ArgumentParser:
      return ap
  
  
@@ -12489,7 +12681,7 @@ index 415078c..f19a3a2 100644
      b = {k: v.flatten(0, 1) for k, v in st.items()}
      b_ip = st_ip.flatten(0, 1)
      b_logp = st_fp[:, :, FP_LOGP].flatten()
-@@ -819,11 +657,13 @@ def update_data(st: dict, st_ip, st_fp, adv, ret, demo=None):
+@@ -819,11 +669,13 @@ def update_data(st: dict, st_ip, st_fp, adv, ret, demo=None):
      b_ret = ret.flatten()
      b_valid = b_ip[:, IP_VALID].float()
      b_adv = adv.flatten()
@@ -12504,7 +12696,7 @@ index 415078c..f19a3a2 100644
      return GU.UpdateData.from_rollout(b, b_ip, b_logp, b_adv, b_ret, b_valid), b_ret, b_val
  
  
-@@ -836,8 +676,78 @@ def lr_at(step: int, args) -> float:
+@@ -836,8 +688,115 @@ def lr_at(step: int, args) -> float:
      return lr
  
  
@@ -12562,14 +12754,51 @@ index 415078c..f19a3a2 100644
 +        return self.counts.tolist()
 +
 +
++def resolve_env_args(args):
++    """Fold the CLI plus the terminal-only reward baseline into the one env config the run uses.
++
++    The trainer always merged SAFE_REWARD into the engine config, but it persisted only the raw
++    --env-json override in config.json / checkpoints, so a standalone run without a full
++    --env-json could not prove the reward contract afterwards (policy_audit.audit_run and
++    require_night_parent demand all sixteen fields). args.env_json now holds the resolved
++    config that is actually handed to the engine, byte-identical on a resume.
++    """
++    try:
++        env_json = json.loads(args.env_json) if args.env_json else {}
++    except ValueError as exc:
++        raise SystemExit(f"--env-json is not valid JSON: {exc}") from exc
++    if not isinstance(env_json, dict):
++        raise SystemExit("--env-json must be a JSON object")
++    if "obs_version" in env_json and env_json["obs_version"] != args.obs_version:
++        raise SystemExit("Mismatched environment and policy observation versions")
++    env_cfg = {"unlock_mode": args.unlock_mode, "stake": args.stake,
++               "endless": args.endless}
++    env_cfg.update(SAFE_REWARD)
++    # The CLI value is written last so a nonzero --step-penalty is visible to the strict
++    # audit below instead of being silently replaced by the safe baseline's zero.
++    env_cfg["step_penalty"] = args.step_penalty
++    if args.deck:
++        env_cfg["deck"] = args.deck
++    env_extra = {"auto_card_order": False, "auto_order": False}
++    if args.obs_version >= 4:
++        env_extra["obs_version"] = args.obs_version
++        if args.no_preview:
++            env_extra["preview"] = False
++    env_extra.update(env_json)
++    env_cfg.update(env_extra)
++    if env_cfg.get("hand_move_budget", 0) and args.obs_version != 5:
++        raise SystemExit("hand swaps need an obs_version 5 policy")
++    args.env_json = json.dumps(env_cfg, separators=(",", ":"))
++    return args
++
++
  def main() -> int:
      args = build_parser().parse_args()
 +    args.policy_only_abi = be.POLICY_ONLY_ABI
++    args = resolve_env_args(args)
 +    try:
 +        require_neutral_options(vars(args))
-+        env_json = json.loads(args.env_json) if args.env_json else {}
-+        if "obs_version" in env_json and env_json["obs_version"] != args.obs_version:
-+            raise ValueError("Mismatched environment and policy observation versions")
++        env_json = json.loads(args.env_json)
 +        if args.resume and args.init_model:
 +            raise ValueError("Use only one checkpoint source")
 +        ts_ckpt = _checkpoint_has_type_skip(args.resume or args.init_model)
@@ -12583,7 +12812,7 @@ index 415078c..f19a3a2 100644
      # (0.75x: the supervisor already waited for the full amount; leave room for
      # the few seconds between its check and this one)
      if commit_free_gb() < 0.75 * args.need_commit_gb:
-@@ -866,7 +776,15 @@ def main() -> int:
+@@ -866,7 +825,15 @@ def main() -> int:
      torch.backends.cuda.matmul.allow_tf32 = True
      torch.backends.cudnn.allow_tf32 = True
      device = torch.device(args.device)
@@ -12600,7 +12829,7 @@ index 415078c..f19a3a2 100644
      if args.vram_fraction > 0 and device.type == "cuda":
          torch.cuda.set_per_process_memory_fraction(args.vram_fraction)
  
-@@ -881,57 +799,59 @@ def main() -> int:
+@@ -881,57 +848,59 @@ def main() -> int:
                               "descriptor tables (desc_catalog / desc_blind)")
          desc = {"catalog": np.array(be.desc_catalog()[0]), "blind": np.array(be.desc_blind()[0])}
          log(f"descriptor tables: catalog {desc['catalog'].shape}, blind {desc['blind'].shape}")
@@ -12685,7 +12914,7 @@ index 415078c..f19a3a2 100644
          global_step = int(ck.get("global_step", 0))
          best_score = float(ck.get("best_score", -1.0))
          log(f"resumed from {args.resume} @ {global_step:,}")
-@@ -939,13 +859,14 @@ def main() -> int:
+@@ -939,13 +908,14 @@ def main() -> int:
              log("note: the checkpoint's descriptor table differs from this engine build's; "
                  "the checkpoint's table is kept (it is what the net was trained with)")
      elif args.init_model:
@@ -12703,7 +12932,7 @@ index 415078c..f19a3a2 100644
          assert not bad and not unexpected, (bad, unexpected)
          log(f"warm-started weights from {args.init_model} "
              f"({len(missing)} new tensors left at their initial values)")
-@@ -961,19 +882,6 @@ def main() -> int:
+@@ -961,19 +931,6 @@ def main() -> int:
              ema_n = int(ck.get("ema_n", 0))
          log(f"weight EMA: decay {args.ema_decay} ({ema_n} steps so far)")
  
@@ -12723,16 +12952,19 @@ index 415078c..f19a3a2 100644
      @contextlib.contextmanager
      def averaged_weights():
          """Body runs with the EMA weights swapped in IN PLACE (the acting graphs
-@@ -999,24 +907,32 @@ def main() -> int:
-                "endless": args.endless, "step_penalty": args.step_penalty}
-     if args.deck:
-         env_cfg["deck"] = args.deck
+@@ -995,28 +952,29 @@ def main() -> int:
+             swap()
+ 
+     # ---- env -----------------------------------------------------------------
+-    env_cfg = {"unlock_mode": args.unlock_mode, "stake": args.stake,
+-               "endless": args.endless, "step_penalty": args.step_penalty}
+-    if args.deck:
+-        env_cfg["deck"] = args.deck
 -    env_extra = {}
-+    env_extra = {"auto_card_order": False, "auto_order": False}
-     if args.obs_version >= 4:
-         env_extra["obs_version"] = args.obs_version
-         if args.no_preview:
-             env_extra["preview"] = False
+-    if args.obs_version >= 4:
+-        env_extra["obs_version"] = args.obs_version
+-        if args.no_preview:
+-            env_extra["preview"] = False
 -    if args.env_json:
 -        env_extra.update(json.loads(args.env_json))
 -    if args.obs_version >= 5:
@@ -12740,11 +12972,14 @@ index 415078c..f19a3a2 100644
 -        # ~60% of its actions and wins 0.68 instead of 0.89 without it (log 24.5). An explicit
 -        # {"auto_order": false} in --env-json still wins.
 -        env_extra.setdefault("auto_order", True)
-+    env_extra.update(env_json)
-     env_cfg.update(env_extra)
-+    if env_cfg.get("hand_move_budget", 0) and args.obs_version != 5:
-+        raise SystemExit("hand swaps need an obs_version 5 policy")
-+    require_neutral_options(env_cfg)
+-    env_cfg.update(env_extra)
++    # args.env_json was resolved at the top of main (CLI + SAFE_REWARD + deck/stake/unlock),
++    # so this is exactly the config that config.json and every checkpoint record.
++    env_cfg = json.loads(args.env_json)
++    env_extra = {k: v for k, v in env_cfg.items()
++                 if k not in ("unlock_mode", "stake", "endless", "deck", "step_penalty",
++                              *SAFE_REWARD)}
++    require_neutral_options(env_cfg, require_complete_rewards=True)
 +    log("Policy-only environment. Manual ordering and native movement budgets.")
      vec = be.BalatroVecEnv(N, env_cfg, threads=args.threads)
      host, arrays = P.alloc_buffers(N)
@@ -12766,7 +13001,7 @@ index 415078c..f19a3a2 100644
      obs_host = P.obs_dict(arrays["obs_f"], arrays["obs_i"])
  
      actor = PackedActor(policy, host, device, amp_dtype, greedy=False,
-@@ -1027,7 +943,7 @@ def main() -> int:
+@@ -1027,7 +985,7 @@ def main() -> int:
          policy, hp, amp_dtype, device,
          graph=args.graph_mode if args.graph_update else None,
          buckets=tuple(int(x) for x in args.graph_buckets.split(",")),
@@ -12775,7 +13010,7 @@ index 415078c..f19a3a2 100644
      log(f"update: {'CUDA graphs (' + args.graph_mode + ')' if updater.active else 'eager'}")
  
      # ---- rollout storage (device, packed) -----------------------------------
-@@ -1043,8 +959,7 @@ def main() -> int:
+@@ -1043,8 +1001,7 @@ def main() -> int:
      done_np = np.zeros(N, dtype=np.float32)
      done_host = torch.from_numpy(done_np)
  
@@ -12785,7 +13020,7 @@ index 415078c..f19a3a2 100644
      pool = SeedPool(args.curr_buffer, args.curr_ante_thresh)
      if args.resume and ck.get("pool"):
          pool.pool.extend(ck["pool"])
-@@ -1063,29 +978,23 @@ def main() -> int:
+@@ -1063,29 +1020,23 @@ def main() -> int:
      if wall_on:
          log(f"wall starts: {json.dumps(env_cfg['wall_starts'])}"
              + ("" if args.curr_prob == 0 else f" (note: the seed pool is on too, --curr-prob {args.curr_prob})"))
@@ -12823,7 +13058,7 @@ index 415078c..f19a3a2 100644
      if not prog_csv.exists():
          with open(prog_csv, "w", newline="") as f:
              csv.writer(f).writerow(
-@@ -1093,7 +1002,12 @@ def main() -> int:
+@@ -1093,7 +1044,12 @@ def main() -> int:
                   "t_update", "loss_pi", "loss_v", "entropy", "approx_kl", "clipfrac",
                   "explained_var", "ep_ante", "ep_win", "ep_blinds", "ep_len", "ep_ret",
                   "ep_trunc", "episodes", "pool", "fallback", "lr", "micro", "ram_free_gb",
@@ -12837,7 +13072,7 @@ index 415078c..f19a3a2 100644
      eval_csv = run_dir / "eval.csv"
      if not eval_csv.exists():
          with open(eval_csv, "w", newline="") as f:
-@@ -1111,10 +1025,12 @@ def main() -> int:
+@@ -1111,10 +1067,12 @@ def main() -> int:
              sd = policy.state_dict()
          d = {"model": sd, "global_step": global_step,
               "config": vars(args), "best_score": best_score}
@@ -12852,7 +13087,7 @@ index 415078c..f19a3a2 100644
              d["pool"] = list(pool.pool)
              if ema is not None:
                  d["ema"] = [e.detach().clone() for e in ema]
-@@ -1124,6 +1040,12 @@ def main() -> int:
+@@ -1124,6 +1082,12 @@ def main() -> int:
          os.replace(tmp, run_dir / "checkpoints" / name)
  
      eval_hist: deque[float] = deque(maxlen=3)
@@ -12865,7 +13100,7 @@ index 415078c..f19a3a2 100644
      eval_seeds = evalkit.panel_seeds(args.eval_panel, args.eval_n)
  
      eval_stakes = [int(x) for x in args.eval_stakes.split(",") if x.strip()] or [args.stake]
-@@ -1196,14 +1118,14 @@ def main() -> int:
+@@ -1196,14 +1160,14 @@ def main() -> int:
          if (args.curr_prob > 0 and update % args.curr_refresh == 0
                  and len(pool.pool) >= args.curr_min):
              vec.set_curriculum(list(pool.pool), args.curr_prob)
@@ -12884,7 +13119,7 @@ index 415078c..f19a3a2 100644
          for t in range(T):
              ta = time.perf_counter()
              if wall_on:
-@@ -1223,27 +1145,20 @@ def main() -> int:
+@@ -1223,27 +1187,20 @@ def main() -> int:
              st_fp[t].copy_(fp)
              ip_host.copy_(ip)            # blocking D2H: also drains the async H2D copies
              ipn = ip_host.numpy()
@@ -12925,7 +13160,7 @@ index 415078c..f19a3a2 100644
              te = time.perf_counter()
              t_act += te - ta
              try:
-@@ -1256,24 +1171,18 @@ def main() -> int:
+@@ -1256,24 +1213,18 @@ def main() -> int:
                  dump_step_failure(exc, run_dir, global_step, t, arrays, actor, ipn, log)
                  raise
              n_fallback += int(arrays["fallback"].sum())
@@ -12954,7 +13189,7 @@ index 415078c..f19a3a2 100644
                      pool.add(seed_played, goal_reached(arrays, i),
                               int(arrays["final_ante"][i]), bool(arrays["truncated"][i]))
                      if kit_on:
-@@ -1288,9 +1197,6 @@ def main() -> int:
+@@ -1288,9 +1239,6 @@ def main() -> int:
              done_np[:] = done
              st_rew[t].copy_(rew_host)
              st_done[t].copy_(done_host)
@@ -12964,7 +13199,7 @@ index 415078c..f19a3a2 100644
              t_env += time.perf_counter() - te
              global_step += N
          # bootstrap value of the state after the last step
-@@ -1302,23 +1208,26 @@ def main() -> int:
+@@ -1302,23 +1250,26 @@ def main() -> int:
  
          # ---------------- GAE ----------------
          vals = st_fp[:, :, FP_VALUE]
@@ -13001,7 +13236,7 @@ index 415078c..f19a3a2 100644
  
          pi_l, v_l, ent_l, kl_l, cf_l = [], [], [], [], []
          stop = False
-@@ -1341,18 +1250,20 @@ def main() -> int:
+@@ -1341,18 +1292,20 @@ def main() -> int:
                          micro //= 2
                          clean_updates = 0
                          log(f"[oom] micro-batch -> {micro}")
@@ -13027,7 +13262,7 @@ index 415078c..f19a3a2 100644
                  acc = dict(zip(GU.STAT_NAMES, acc_t.tolist()))
                  pi_l.append(acc["pi"]); v_l.append(acc["v"]); ent_l.append(acc["ent"])
                  kl_l.append(acc["kl"]); cf_l.append(acc["cf"])
-@@ -1374,21 +1285,11 @@ def main() -> int:
+@@ -1374,21 +1327,11 @@ def main() -> int:
                  for k, v in sorted(stake_hist.items())))
          if goal_hist and update % 25 == 0:
              log(goal_line(goal_hist))
@@ -13049,7 +13284,7 @@ index 415078c..f19a3a2 100644
          if kit_on and update % 25 == 0 and (kit_hist["kit"] or kit_hist["plain"]):
              nk, npl = len(kit_hist["kit"]), len(kit_hist["plain"])
  
-@@ -1405,13 +1306,36 @@ def main() -> int:
+@@ -1405,13 +1348,36 @@ def main() -> int:
  
          m = stats.means()
          t_tot = time.perf_counter() - t_roll0
@@ -13087,7 +13322,7 @@ index 415078c..f19a3a2 100644
              + (f" | paused {paused:.0f}s" if paused else ""))
          with open(prog_csv, "a", newline="") as f:
              csv.writer(f).writerow(
-@@ -1422,12 +1346,14 @@ def main() -> int:
+@@ -1422,12 +1388,14 @@ def main() -> int:
                   f"{m['ante']:.4f}", f"{m['win']:.4f}", f"{m['blinds']:.3f}", f"{m['len']:.1f}",
                   f"{m['ret']:.3f}", f"{m['trunc']:.4f}", stats.n_episodes, len(pool.pool),
                   n_fallback, f"{lr_now:.6f}", micro, f"{ram_free_gb():.1f}",
@@ -13103,7 +13338,7 @@ index 415078c..f19a3a2 100644
          if global_step - last_eval >= args.eval_every:
              last_eval = global_step
              do_eval()
-@@ -1442,6 +1368,9 @@ def main() -> int:
+@@ -1442,6 +1410,9 @@ def main() -> int:
          do_eval()
      save("final.pt")
      save("final_model.pt", with_optim=False, averaged=True)
@@ -14463,7 +14698,7 @@ index 5ca5c24..75158dd 100644
      }
  }
 diff --git a/engine-py/src/core.rs b/engine-py/src/core.rs
-index 1ce3e6c..91632d9 100644
+index 1ce3e6c..0d8fab8 100644
 --- a/engine-py/src/core.rs
 +++ b/engine-py/src/core.rs
 @@ -11,7 +11,6 @@ use balatro_engine::game::{BlindKind, BlindState, Game, State, PERISHABLE_ROUNDS
@@ -14534,7 +14769,7 @@ index 1ce3e6c..91632d9 100644
          }
      }
  }
-@@ -162,32 +170,25 @@ pub struct EnvConfig {
+@@ -162,32 +170,29 @@ pub struct EnvConfig {
      /// 14 = b_erratic). Applies the Back's `apply_to_run` at reset.
      pub deck: u8,
      /// Env revision, selected with the `obs_version` config key: 3 (legacy,
@@ -14571,10 +14806,14 @@ index 1ce3e6c..91632d9 100644
 -    /// masked, except (budget 2) while a Ceremonial Dagger is owned: which
 -    /// neighbour it eats is a real decision the macro never makes. Default off.
 -    pub auto_order: bool,
++    pub public_aids: bool,
++    pub draw_lookahead: bool,
++    /// Pay real progress only, never skipped positions. Zero preserves legacy runs.
++    pub live_progress: f64,
      /// Per-episode stake sampling for training across difficulties: relative
      /// weights of stakes 1..=8 (need not sum to 1). `None` = every episode at
      /// `stake`. The draw is a pure function of the episode seed
-@@ -213,23 +214,6 @@ pub struct EnvConfig {
+@@ -213,23 +218,6 @@ pub struct EnvConfig {
      /// episode from a hash of the seed. `None` (default) = every episode is a
      /// plain start, bit-identical to a build without the key.
      pub start_kit: Option<crate::kit::KitConfig>,
@@ -14598,7 +14837,7 @@ index 1ce3e6c..91632d9 100644
      /// v4 preview, hidden cards: `true` (default) withholds a play's preview
      /// because of a face-down card that stays in hand only when that card could
      /// change the score (`PlayPreview::held_hidden_matters`); `false` is the
-@@ -237,32 +221,12 @@ pub struct EnvConfig {
+@@ -237,32 +225,12 @@ pub struct EnvConfig {
      /// so old observations can be reproduced bit for bit
      /// (`precise_facedown` config key).
      pub precise_facedown: bool,
@@ -14631,7 +14870,7 @@ index 1ce3e6c..91632d9 100644
      /// CHALLENGE EPISODES (the development log 29.26, package 4): one of the game's 20 challenges
      /// (index into `balatro_engine::challenge::CHALLENGES`) for EVERY episode. A challenge episode
      /// is what `G.FUNCS.start_challenge_run` starts: stake 1, the Challenge Deck, the challenge's own
-@@ -331,46 +295,24 @@ pub fn mix_choice(seed: &str, salt: u64, weights: &[f64]) -> usize {
+@@ -331,46 +299,24 @@ pub fn mix_choice(seed: &str, salt: u64, weights: &[f64]) -> usize {
      last
  }
  
@@ -14686,7 +14925,7 @@ index 1ce3e6c..91632d9 100644
          self
      }
  
-@@ -399,62 +341,23 @@ impl Default for EnvConfig {
+@@ -399,62 +345,26 @@ impl Default for EnvConfig {
              stake: 1,
              deck: 0,
              obs_version: OBS_VERSION_3,
@@ -14696,6 +14935,9 @@ index 1ce3e6c..91632d9 100644
 +            hand_move_budget: 0,
              preview: true,
 -            auto_order: false,
++            public_aids: false,
++            draw_lookahead: false,
++            live_progress: 0.0,
              stake_mix: None,
              deck_mix: None,
              goal_ante: None,
@@ -14751,7 +14993,7 @@ index 1ce3e6c..91632d9 100644
  // ---------------------------------------------------------------------------
  // Actions
  // ---------------------------------------------------------------------------
-@@ -492,6 +395,8 @@ pub enum Action {
+@@ -492,6 +402,8 @@ pub enum Action {
      /// slots, never translated by [`EnvCore::action_from_window`]; the game state
      /// does not change, only how the hand is shown (see [`HandPerm`]).
      Reach(usize, usize),
@@ -14760,7 +15002,7 @@ index 1ce3e6c..91632d9 100644
  }
  
  impl Action {
-@@ -515,6 +420,7 @@ impl Action {
+@@ -515,6 +427,7 @@ impl Action {
              Action::EndShop => A_END_SHOP,
              Action::RerollBoss => A_REROLL_BOSS,
              Action::Reach(..) => A_REACH,
@@ -14768,7 +15010,7 @@ index 1ce3e6c..91632d9 100644
          }
      }
  }
-@@ -547,8 +453,8 @@ impl Action {
+@@ -547,8 +460,8 @@ impl Action {
  /// reach, and whenever the forced card is already inside the window (so for all
  /// hands of <= 8 cards the observation is the one it always was).
  ///
@@ -14779,7 +15021,7 @@ index 1ce3e6c..91632d9 100644
  /// interface (arrays, `a_sub`, `"slots": "window"` dict actions) is permuted.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub struct HandPerm {
-@@ -758,7 +664,7 @@ pub struct Masks {
+@@ -758,7 +671,7 @@ pub struct Masks {
      /// Buy the Voucher-Tag voucher shown in `x5` shop row r (Buy index `N_SHOP + r`).
      pub shop_buy_x: [bool; VOUCH_X5],
      pub use_target_bounds_x: [[i32; 2]; CONS_X5],
@@ -14788,7 +15030,7 @@ index 1ce3e6c..91632d9 100644
      /// Window-subset space, so `obs_space` keeps it as it is. Packed as `play_sub_mask`.
      pub build: crate::build::BuildMask,
  }
-@@ -1090,10 +996,7 @@ pub fn select_unlock_groups(
+@@ -1090,10 +1003,7 @@ pub fn select_unlock_groups(
  // Skip tags the engine actually models
  // ---------------------------------------------------------------------------
  
@@ -14800,7 +15042,7 @@ index 1ce3e6c..91632d9 100644
  pub use balatro_engine::game::MODELED_TAGS as MODELED_SKIP_TAGS;
  
  pub fn skip_tag_modeled(key: &str) -> bool {
-@@ -1133,10 +1036,12 @@ pub struct EnvCore {
+@@ -1133,10 +1043,12 @@ pub struct EnvCore {
      /// so the trainer can bucket learning curves per rung. Purely a start-state
      /// tag — it never touches scoring/RNG.
      pub last_rung: i32,
@@ -14815,7 +15057,7 @@ index 1ce3e6c..91632d9 100644
      /// Revision 5: the reach swaps made since the last other action, as pairs of
      /// window-space slots `(outside, window)` in order (at most `REACH_MAX`).
      /// They define how the hand is shown to the policy (see [`HandPerm`]); any
-@@ -1153,70 +1058,16 @@ pub struct EnvCore {
+@@ -1153,70 +1065,16 @@ pub struct EnvCore {
      /// The goal ante's boss has fallen this episode (the episode's win, whether
      /// or not `endless` kept it running).
      pub goal_reached: bool,
@@ -14890,7 +15132,7 @@ index 1ce3e6c..91632d9 100644
  impl EnvCore {
      pub fn new(config: EnvConfig) -> EnvCore {
          let seed = seed_from_int(0);
-@@ -1233,31 +1084,17 @@ impl EnvCore {
+@@ -1233,31 +1091,17 @@ impl EnvCore {
              blind_discards: Vec::new(),
              last_rung: -1,
              joker_moves: 0,
@@ -14926,7 +15168,7 @@ index 1ce3e6c..91632d9 100644
          e.reset(&seed);
          e.episode = 0;
          e
-@@ -1367,20 +1204,19 @@ impl EnvCore {
+@@ -1367,20 +1211,19 @@ impl EnvCore {
              None => self.config.goal_ante,
          };
          self.goal_reached = false;
@@ -14952,7 +15194,7 @@ index 1ce3e6c..91632d9 100644
      }
  
      /// The episode's goal ante G: the boss of ante G ends the episode with the
-@@ -1392,147 +1228,6 @@ impl EnvCore {
+@@ -1392,147 +1235,6 @@ impl EnvCore {
          self.goal.unwrap_or(self.game.win_ante)
      }
  
@@ -15100,7 +15342,7 @@ index 1ce3e6c..91632d9 100644
      // -----------------------------------------------------------------
      // Reverse-curriculum start-state builders
      //
-@@ -1951,9 +1646,7 @@ impl EnvCore {
+@@ -1951,9 +1653,7 @@ impl EnvCore {
      }
  
      /// Window-slot targets -> real positions: ascending, except The Death
@@ -15111,7 +15353,7 @@ index 1ce3e6c..91632d9 100644
      fn map_targets(&self, perm: &HandPerm, t: Vec<usize>, keep_order: bool) -> Vec<usize> {
          let mut v: Vec<usize> = t.iter().map(|&k| perm.map(k)).collect();
          if !keep_order {
-@@ -1970,14 +1663,14 @@ impl EnvCore {
+@@ -1970,14 +1670,14 @@ impl EnvCore {
      /// Translate an action whose hand indices are WINDOW slots (a policy /
      /// `a_sub` action) into the engine's real hand positions, in the current
      /// state. Play / discard sets come back ascending; consumable and pack
@@ -15128,7 +15370,7 @@ index 1ce3e6c..91632d9 100644
              Action::Play(p) => Action::Play(perm.real_sorted(&p)),
              Action::Discard(p) => Action::Discard(perm.real_sorted(&p)),
              Action::UseConsumable(i, t) => {
-@@ -1998,7 +1691,7 @@ impl EnvCore {
+@@ -1998,7 +1698,7 @@ impl EnvCore {
      }
  
      /// The inverse of [`EnvCore::action_from_window`]: an action in REAL hand
@@ -15137,7 +15379,7 @@ index 1ce3e6c..91632d9 100644
      /// WINDOW slots the policy interface uses ([`HandPerm::unmap`]); play /
      /// discard sets are returned ascending, target lists keep their order.
      pub fn action_to_window(&self, a: Action) -> Action {
-@@ -2007,6 +1700,7 @@ impl EnvCore {
+@@ -2007,6 +1707,7 @@ impl EnvCore {
              return a;
          }
          match a {
@@ -15145,7 +15387,7 @@ index 1ce3e6c..91632d9 100644
              Action::Play(p) => Action::Play(perm.window_sorted(&p)),
              Action::Discard(p) => Action::Discard(perm.window_sorted(&p)),
              Action::UseConsumable(i, t) => {
-@@ -2110,6 +1804,10 @@ impl EnvCore {
+@@ -2110,6 +1811,10 @@ impl EnvCore {
      // Masks
      // -----------------------------------------------------------------
  
@@ -15156,7 +15398,17 @@ index 1ce3e6c..91632d9 100644
      pub fn masks(&self) -> Masks {
          let mut m = Masks::default();
          let g = &self.game;
-@@ -2146,17 +1844,7 @@ impl EnvCore {
+@@ -2118,6 +1823,9 @@ impl EnvCore {
+         }
+         let hand_n = self.hand_len();
+         let ihs = self.in_hand_select();
++        m.action_type[A_REARRANGE_HAND] = self.config.is_v5()
++            && hand_n >= 2 && self.hand_moves < self.config.hand_move_budget
++            && g.can_rearrange_hand();
+ 
+         // Hand card selectability + forced (Cerulean Bell).
+         for i in 0..hand_n {
+@@ -2146,17 +1854,7 @@ impl EnvCore {
          // move is illegal until any other action resets the counter (0 = always
          // illegal, negative = unlimited). The mask is a function of the
          // observation (g_pv[PV_JOKER_MOVES]).
@@ -15175,7 +15427,7 @@ index 1ce3e6c..91632d9 100644
          if b >= 0 && self.joker_moves as i64 >= b as i64 {
              m.joker_move = [false; MAX_JOKERS];
              m.joker_move_x = [false; JOK_X5];
-@@ -2188,55 +1876,26 @@ impl EnvCore {
+@@ -2188,38 +1886,14 @@ impl EnvCore {
                  // unlimited, $10): the engine's own predicate, parity-tested
                  // against button_callbacks.lua:2784-2798.
                  m.action_type[A_REROLL_BOSS] = self.config.is_v5() && g.can_reroll_boss();
@@ -15217,11 +15469,7 @@ index 1ce3e6c..91632d9 100644
                      m.select_bounds[0] = [lo.min(hi), hi];
                      if g.discards_left > 0 {
                          m.action_type[A_DISCARD] = true;
-                         m.select_bounds[1] = [1i32.max(forced_n).min(hi), hi];
-                     }
-+                    m.action_type[A_REARRANGE_HAND] = self.config.is_v5()
-+                        && hand_n >= 2 && self.hand_moves < self.config.hand_move_budget;
-                     // Revision 5: bring a held card into the play window (the hand
+@@ -2229,14 +1903,7 @@ impl EnvCore {
                      // is longer than the window, and a reach is still allowed).
                      m.action_type[A_REACH] = self.config.is_v5()
                          && hand_n > HAND_WINDOW
@@ -15237,7 +15485,7 @@ index 1ce3e6c..91632d9 100644
                  }
              }
              State::RoundEval => {
-@@ -2294,13 +1953,9 @@ impl EnvCore {
+@@ -2294,13 +1961,8 @@ impl EnvCore {
                      };
                  }
                  m.action_type[A_PICK_PACK_CARD] = m.pack_pick.iter().any(|&b| b);
@@ -15248,13 +15496,19 @@ index 1ce3e6c..91632d9 100644
 -                // whose other cards all need hand targets): the env keeps the skip then, so a
 -                // non-terminal state always has a legal action (the development log 29.24, Review).
 -                m.action_type[A_SKIP_PACK] = g.can_skip_pack() || !m.action_type[A_PICK_PACK_CARD];
-+                // Respect the game's skip button. The stall guard truncates a
-+                // genuinely stuck state without inventing a legal skip.
++                // A stuck pack is an error, never an implicit skip.
 +                m.action_type[A_SKIP_PACK] = g.can_skip_pack();
              }
              State::GameOver => {}
          }
-@@ -2373,19 +2028,7 @@ impl EnvCore {
+@@ -2367,25 +2029,14 @@ impl EnvCore {
+         }
+         let t = a.type_index();
+         if !m.action_type[t] {
++            self.require_live_mask(m)?;
+             return Err(format!(
+                 "action type {t} is masked in state {:?}",
+                 self.game.state
              ));
          }
          match a {
@@ -15275,7 +15529,7 @@ index 1ce3e6c..91632d9 100644
              Action::Discard(pos) => self.check_subset(pos, m.select_bounds[1], m, "discard"),
              Action::SellJoker(i) => {
                  if *i >= self.joker_cap() || !m.joker_sell_at(*i) {
-@@ -2425,7 +2068,9 @@ impl EnvCore {
+@@ -2425,7 +2076,9 @@ impl EnvCore {
              }
              Action::MoveJoker(i, j) => {
                  let n = self.game.jokers.len().min(self.joker_cap());
@@ -15286,7 +15540,7 @@ index 1ce3e6c..91632d9 100644
                      return Err(format!("move_joker: invalid slots {i} -> {j}"));
                  }
                  Ok(())
-@@ -2460,6 +2105,12 @@ impl EnvCore {
+@@ -2460,6 +2113,12 @@ impl EnvCore {
                  Ok(())
              }
              Action::Reach(p, s) => self.check_reach(*p, *s, m),
@@ -15299,7 +15553,7 @@ index 1ce3e6c..91632d9 100644
              _ => Ok(()), // covered by the type mask
          }
      }
-@@ -2534,9 +2185,6 @@ impl EnvCore {
+@@ -2534,9 +2193,6 @@ impl EnvCore {
                  true
              }
              Action::Play(pos) => {
@@ -15309,7 +15563,7 @@ index 1ce3e6c..91632d9 100644
                  let r = g.play(pos.clone());
                  return Ok(Some(LastPlay {
                      hand_name: r.hand.name(),
-@@ -2554,10 +2202,8 @@ impl EnvCore {
+@@ -2554,10 +2210,8 @@ impl EnvCore {
              Action::SellJoker(i) => g.sell_joker(*i),
              Action::SellConsumable(i) => g.sell_consumable(*i),
              Action::UseConsumable(i, targets) => {
@@ -15322,7 +15576,7 @@ index 1ce3e6c..91632d9 100644
                  }
                  g.use_consumable(*i, targets.clone())
              }
-@@ -2565,11 +2211,14 @@ impl EnvCore {
+@@ -2565,11 +2219,14 @@ impl EnvCore {
              // joker_meta in lockstep (validate() already bounds i, j and
              // guarantees i != j). The previous inline copy used a `> i` meta
              // guard that could desync the two vectors' ordering/length.
@@ -15338,7 +15592,7 @@ index 1ce3e6c..91632d9 100644
              Action::Reach(..) => true, // arrangement only (see `step_masked`)
              Action::Buy(i) => {
                  if *i == SHOP_VOUCHER_ROW {
-@@ -2595,13 +2244,12 @@ impl EnvCore {
+@@ -2595,13 +2252,12 @@ impl EnvCore {
              Action::Reroll => g.reroll(),
              Action::OpenPack(i) => g.buy_pack(*i),
              Action::PickPackCard(i, targets) => {
@@ -15354,7 +15608,16 @@ index 1ce3e6c..91632d9 100644
                  }
                  g.pack_pick(*i, targets.clone())
              }
-@@ -2651,22 +2299,7 @@ impl EnvCore {
+@@ -2641,7 +2297,7 @@ impl EnvCore {
+     ///   mutation of `game` invalidates them.
+     /// * returns `(out, post)`: `post` is exactly what `self.masks()` returns
+     ///   after this call (all-default once the episode is done), computed once
+-    ///   and shared by the stall guard and the exported mask.
++    ///   and shared by the live-state check and the exported mask.
+     pub fn step_masked(
+         &mut self,
+         a: &Action,
+@@ -2651,89 +2307,108 @@ impl EnvCore {
              Some(m) => self.validate_with(a, m)?,
              None => self.validate(a)?,
          }
@@ -15378,7 +15641,12 @@ index 1ce3e6c..91632d9 100644
          let pre_state = self.game.state;
          let pre_won = self.game.won;
          let goal = self.goal_ante();
-@@ -2678,62 +2311,78 @@ impl EnvCore {
+         let pre_ante = self.game.ante;
+         let pre_blind_kind = self.game.blind.as_ref().map(|b| b.kind);
+         let pre_blind_chips = self.game.blind.as_ref().map(|b| b.chips);
++        let pre_chips = self.game.chips;
+         let pre_dollars = self.game.dollars;
+         // Deck-quality shaping is off by default: skip the (O(deck)) potential.
          let phi_on = self.config.reward.deck_quality_coef != 0.0;
          let pre_phi = if phi_on { deck_phi(&self.game) } else { 0.0 };
          // Revision 5: remember the hand cards about to be discarded face down.
@@ -15448,10 +15716,22 @@ index 1ce3e6c..91632d9 100644
 -                if let Some(t) = HAND_TYPES.iter().position(|h| h.name() == lp.hand_name) {
 -                    if tp[t] != 0.0 {
 -                        out.reward += tp[t];
--                    }
--                }
--            }
--        }
++        // Dense feedback only from realized changes to the public blind meter.
++        // On a clear settle the remainder, including a changed blind requirement.
++        let dense = self.config.live_progress;
++        if dense > 0.0 && pre_state == State::SelectingHand && (1..=goal).contains(&pre_ante) {
++            if let (Some(kind), Some(req)) = (pre_blind_kind, pre_blind_chips) {
++                let position = (pre_ante - 1) * 3 + kind as i32 + 1;
++                if position > self.position_paid && req.is_finite() && req > 0.0 {
++                    let before = (pre_chips / req).clamp(0.0, 1.0);
++                    let after = if g.state == State::RoundEval { 1.0 }
++                        else { (g.chips / g.blind.as_ref().map_or(req, |b| b.chips)).clamp(0.0, 1.0) };
++                    if before.is_finite() && after.is_finite() {
++                        out.reward += dense * (after - before);
+                     }
+                 }
+             }
+         }
 -
          // Blind cleared: any transition into RoundEval (plays, and sells
          // that disable Verdant Leaf mid-round).
@@ -15464,12 +15744,13 @@ index 1ce3e6c..91632d9 100644
 +                1.0
 +            };
              out.reward += r.blind_base * f;
-+            // No payout on SkipBlind. The next actual clear catches up to that position.
-+            if r.position_clear != 0.0 && (1..=goal).contains(&pre_ante) {
++            // No payout on SkipBlind. Only legacy mode pays skipped positions on a later clear.
++            if (r.position_clear != 0.0 || dense > 0.0) && (1..=goal).contains(&pre_ante) {
 +                if let Some(kind) = pre_blind_kind {
 +                    let position = (pre_ante - 1) * 3 + kind as i32 + 1;
 +                    if position > self.position_paid {
-+                        out.reward += r.position_clear * (position - self.position_paid) as f64;
++                        let units = if dense > 0.0 { 1 } else { position - self.position_paid };
++                        out.reward += r.position_clear * units as f64;
 +                        self.position_paid = position;
 +                    }
 +                }
@@ -15483,7 +15764,7 @@ index 1ce3e6c..91632d9 100644
                  // Depth after the win: a boss at a new deepest ante above the goal, once per ante.
                  if r.post_goal_ante != 0.0 && self.goal_reached && pre_ante > goal && pre_ante > self.post_goal_paid {
                      out.reward += r.post_goal_ante;
-@@ -2787,10 +2436,12 @@ impl EnvCore {
+@@ -2787,10 +2462,12 @@ impl EnvCore {
                  out.terminated = true;
              }
          }
@@ -15498,7 +15779,43 @@ index 1ce3e6c..91632d9 100644
                  // An unclearable round (a NaN requirement from ante 39, or an
                  // inf one: ln1p_sat saturates both to the same ceiling) must not
                  // read as "nearly cleared" when the score is inf too (inf / inf
-@@ -2832,8 +2483,7 @@ impl EnvCore {
+@@ -2805,24 +2482,25 @@ impl EnvCore {
+         if !out.terminated && self.steps >= self.config.max_steps {
+             out.truncated = true;
+         }
+-        // Post-step masks, built once. `self.done` is still false here, so
+-        // `masks()` is the real mask; the stall guard (theoretical: empty hand,
+-        // no discards, nothing else legal) truncates rather than deadlocks.
++        // A failed postcondition must never reach episode statistics or auto-reset.
++        // The engine has already applied the action: abort this batch, do not retry.
+         let mut post = Masks::default();
+         if !out.terminated && !out.truncated {
+             post = self.masks();
+-            if !post.action_type.iter().any(|&b| b) {
+-                out.truncated = true;
+-            }
++            self.require_live_mask(&post)?;
+         }
+         self.done = out.terminated || out.truncated;
+-        if self.done {
+-            // `masks()` of a finished episode is all-default.
+-            post = Masks::default();
+-        }
+         Ok((out, post))
+     }
+ 
++    fn require_live_mask(&self, m: &Masks) -> Result<(), String> {
++        if !m.action_type.iter().any(|&b| b) {
++            return Err(format!("empty action mask in live {:?} at step {} (cap {}); abort batch",
++                               self.game.state, self.steps, self.config.max_steps));
++        }
++        Ok(())
++    }
++
+     // -----------------------------------------------------------------
+     // Legal-action enumeration (search / debug / random-legal agents)
+     // -----------------------------------------------------------------
+@@ -2832,8 +2510,7 @@ impl EnvCore {
      }
  
      /// The first `cap` entries of [`legal_actions`](Self::legal_actions), in
@@ -15508,7 +15825,7 @@ index 1ce3e6c..91632d9 100644
      pub fn legal_actions_upto(&self, cap: usize) -> Vec<Action> {
          let mut out = Vec::new();
          if self.done {
-@@ -2865,17 +2515,7 @@ impl EnvCore {
+@@ -2865,17 +2542,7 @@ impl EnvCore {
              .collect();
          let forced: Vec<usize> = (0..hand_cap).filter(|&i| m.card_forced_at(i)).collect();
          if m.action_type[A_PLAY] {
@@ -15527,7 +15844,7 @@ index 1ce3e6c..91632d9 100644
          }
          full!();
          if m.action_type[A_DISCARD] {
-@@ -2908,7 +2548,7 @@ impl EnvCore {
+@@ -2908,7 +2575,7 @@ impl EnvCore {
              let n = g.jokers.len().min(self.joker_cap());
              for i in 0..n {
                  for j in 0..n {
@@ -15536,7 +15853,7 @@ index 1ce3e6c..91632d9 100644
                          out.push(Action::MoveJoker(i, j));
                      }
                  }
-@@ -2978,8 +2618,17 @@ impl EnvCore {
+@@ -2978,8 +2645,17 @@ impl EnvCore {
          if m.action_type[A_REROLL_BOSS] {
              out.push(Action::RerollBoss);
          }
@@ -15556,7 +15873,7 @@ index 1ce3e6c..91632d9 100644
          if m.action_type[A_REACH] {
              for p in HAND_WINDOW..self.hand_len() {
                  for s in 0..HAND_WINDOW {
-@@ -2992,7 +2641,7 @@ impl EnvCore {
+@@ -2992,7 +2668,7 @@ impl EnvCore {
          out
      }
  
@@ -15565,7 +15882,7 @@ index 1ce3e6c..91632d9 100644
      fn target_sets(&self, key: &str, bounds: [i32; 2]) -> Vec<Vec<usize>> {
          let hand_n = self.hand_len();
          if bounds == [0, 0] {
-@@ -3000,10 +2649,11 @@ impl EnvCore {
+@@ -3000,10 +2676,11 @@ impl EnvCore {
          }
          let mut sets = Vec::new();
          if key == "c_aura" {
@@ -15580,7 +15897,7 @@ index 1ce3e6c..91632d9 100644
                      sets.push(vec![i]);
                  }
              }
-@@ -3168,15 +2818,17 @@ impl EnvCore {
+@@ -3168,15 +2845,17 @@ impl EnvCore {
          self.fill_obs(&mut m);
      }
  
@@ -15603,7 +15920,7 @@ index 1ce3e6c..91632d9 100644
          // ---- hand ----
          let perm = self.hand_perm();
          for k in 0..g.hand.len().min(self.hand_cap()) {
-@@ -3190,7 +2842,19 @@ impl EnvCore {
+@@ -3190,7 +2869,19 @@ impl EnvCore {
          }
  
          // ---- jokers ----
@@ -15623,7 +15940,7 @@ index 1ce3e6c..91632d9 100644
              let j = &g.jokers[i];
              let key: &str = g
                  .joker_meta
-@@ -3326,15 +2990,19 @@ impl EnvCore {
+@@ -3326,15 +3017,19 @@ impl EnvCore {
          // becomes non-deducible. Zone sizes (deck_aux[0..3]) stay the TRUE
          // draw-pile / hand / discard counts — the agent already sees how many
          // slots are face-down, so keeping them exact leaks nothing.
@@ -15647,7 +15964,7 @@ index 1ce3e6c..91632d9 100644
              fold_card_distribution(&mut o.deck_remaining, &mut o.deck_aux, c);
          }
          o.deck_aux[0] = g.deck.cards.len() as f32;
-@@ -3343,18 +3011,13 @@ impl EnvCore {
+@@ -3343,18 +3038,13 @@ impl EnvCore {
  
          // ---- deck modified-card tokens (obs v2 H1) ----
          // The JOINT identity (rank <-> enhancement/seal/edition) of every
@@ -15669,7 +15986,7 @@ index 1ce3e6c..91632d9 100644
              .filter(|c| is_modified(c) || (v5 && c.perma_bonus > 0.0))
              .collect();
          if v5 {
-@@ -3527,10 +3190,13 @@ impl EnvCore {
+@@ -3527,10 +3217,13 @@ impl EnvCore {
          if let Some(bl) = &g.blind {
              o.global_ids[GID_BLIND] = catalog::blind_id(&bl.key);
          }
@@ -15687,12 +16004,14 @@ index 1ce3e6c..91632d9 100644
          if !g.voucher.is_empty() && voucher_visible {
              o.global_ids[GID_VOUCHER] = catalog::voucher_index(&g.voucher)
                  .map(|i| i as i64 + 1)
-@@ -3614,7 +3280,12 @@ impl EnvCore {
+@@ -3614,7 +3307,14 @@ impl EnvCore {
          }
          let x = &mut o.x5[X5_G..X5_G + X5_G_LEN];
          if g.state == State::SelectingHand {
 -            x[X5G_REACH_LEFT] = (REACH_MAX - self.reach.len().min(REACH_MAX)) as f32 / REACH_MAX as f32;
 +            x[X5G_REACH_LEFT] = (REACH_MAX - self.reaches_used().min(REACH_MAX)) as f32 / REACH_MAX as f32;
++        }
++        if g.can_rearrange_hand() && self.hand_len() >= 2 {
 +            let budget = self.config.hand_move_budget;
 +            if budget > 0 {
 +                x[X5G_HAND_LEFT] = budget.saturating_sub(self.hand_moves) as f32 / budget as f32;
@@ -15701,7 +16020,7 @@ index 1ce3e6c..91632d9 100644
          }
          x[X5G_OUTSIDE] = self.cards_outside_window() as f32 / 16.0;
          let clip = |n: usize, cap: usize| (n.saturating_sub(cap) as f32 / 8.0).min(1.0);
-@@ -3626,6 +3297,13 @@ impl EnvCore {
+@@ -3626,6 +3326,13 @@ impl EnvCore {
          }
      }
  
@@ -16101,10 +16420,10 @@ index f177dec..0000000
 -    Rule::ALL.iter().map(|r| r.name().to_string()).collect()
 -}
 diff --git a/engine-py/src/lib.rs b/engine-py/src/lib.rs
-index 52ac228..36e65bf 100644
+index 52ac228..4f286a6 100644
 --- a/engine-py/src/lib.rs
 +++ b/engine-py/src/lib.rs
-@@ -15,7 +15,6 @@ pub mod build;
+@@ -15,10 +15,11 @@ pub mod build;
  pub mod catalog;
  pub mod core;
  pub mod descriptors;
@@ -16112,7 +16431,12 @@ index 52ac228..36e65bf 100644
  pub mod kit;
  pub mod obs_r5;
  pub mod obs_v4;
-@@ -189,69 +188,49 @@ fn parse_goal_mix(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<(i32, f64)>>> {
++#[cfg(feature="public-aids")]
++mod public_aids;
+ pub mod packed;
+ pub mod spec;
+ pub mod subsets;
+@@ -189,69 +190,49 @@ fn parse_goal_mix(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<(i32, f64)>>> {
      Ok(Some(mix))
  }
  
@@ -16208,7 +16532,7 @@ index 52ac228..36e65bf 100644
              "score_coef" => cfg.reward.score_coef = v.extract()?,
              "money_coef" => cfg.reward.money_coef = v.extract()?,
              "deck_quality_coef" => cfg.reward.deck_quality_coef = v.extract()?,
-@@ -414,67 +393,26 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
+@@ -414,67 +395,29 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
                  }
                  cfg.obs_version = n as u8;
              }
@@ -16217,6 +16541,9 @@ index 52ac228..36e65bf 100644
              "move_budget" => move_budget = Some(v.extract()?),
 +            "hand_move_budget" => cfg.hand_move_budget = v.extract()?,
              "preview" => cfg.preview = v.extract()?,
++            "public_aids" => cfg.public_aids = v.extract()?,
++            "draw_lookahead" => cfg.draw_lookahead = v.extract()?,
++            "live_progress" => cfg.live_progress = v.extract()?,
              "precise_facedown" => cfg.precise_facedown = v.extract()?,
 -            "auto_order" => cfg.auto_order = v.extract()?,
 -            "auto_card_order" => card_order = Some(v.extract()?),
@@ -16288,7 +16615,7 @@ index 52ac228..36e65bf 100644
              other => {
                  return Err(PyKeyError::new_err(format!(
                      "unknown config key {other:?}"
-@@ -495,77 +433,16 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
+@@ -495,75 +438,23 @@ fn parse_config(d: Option<&Bound<'_, PyDict>>) -> PyResult<EnvConfig> {
              "unlock_p_fresh/unlock_p_full must be >= 0 and sum to <= 1",
          ));
      }
@@ -16306,8 +16633,8 @@ index 52ac228..36e65bf 100644
 -            "build_goal and build_goal_mix exclude each other: give one goal or a mix",
 -        ));
 +    cfg.move_budget = move_budget.unwrap_or(if cfg.is_v4() { 3 } else { -1 });
-+    if cfg.observe_last_tarot_planet && !cfg.is_v5() {
-+        return Err(PyValueError::new_err("observe_last_tarot_planet needs obs_version 5"));
++    if cfg.public_aids && !(cfg!(feature="public-aids") && cfg.is_v5() && cfg.preview) {
++        return Err(PyValueError::new_err("public_aids requires the enhanced v5 preview build"));
      }
 -    if build_fixed.is_some() || build_mix.is_some() {
 -        let b = crate::build::BuildCfg {
@@ -16324,12 +16651,12 @@ index 52ac228..36e65bf 100644
 -        cfg.build = Some(b);
 -    } else if build_switch.is_some_and(|p| p != 0.0) {
 -        return Err(PyValueError::new_err("build_goal_switch needs build_goal_mix"));
-+    if cfg.hand_move_budget > 0 && (!cfg.is_v5() || cfg.move_budget < 0) {
-+        return Err(PyValueError::new_err("hand_move_budget needs v5 and finite move_budget"));
++    if cfg.draw_lookahead && !cfg.public_aids {
++        return Err(PyValueError::new_err("draw_lookahead requires public_aids"));
      }
-     Ok(cfg)
- }
- 
+-    Ok(cfg)
+-}
+-
 -/// A build-goal name ("none", "pair", "flush", ... any of `build::BUILD_NAMES`) -> its code.
 -fn build_code_or_err(s: &str) -> PyResult<u8> {
 -    crate::build::build_code(s).ok_or_else(|| {
@@ -16357,21 +16684,26 @@ index 52ac228..36e65bf 100644
 -            return Err(PyValueError::new_err(format!("build_goal_mix names {name:?} twice")));
 -        }
 -        mix.push((c, w));
--    }
++    if !cfg.live_progress.is_finite() || !(0.0..=1.0).contains(&cfg.live_progress) {
++        return Err(PyValueError::new_err("invalid live_progress"));
+     }
 -    if mix.is_empty() {
 -        return Ok(None);
--    }
++    if cfg.observe_last_tarot_planet && !cfg.is_v5() {
++        return Err(PyValueError::new_err("observe_last_tarot_planet needs obs_version 5"));
+     }
 -    mix.sort_by_key(|m| m.0);
 -    if mix.iter().map(|m| m.1).sum::<f64>() <= 0.0 {
 -        return Err(PyValueError::new_err("build_goal_mix weights are all zero"));
--    }
++    if cfg.hand_move_budget > 0 && (!cfg.is_v5() || cfg.move_budget < 0) {
++        return Err(PyValueError::new_err("hand_move_budget needs v5 and finite move_budget"));
+     }
 -    Ok(Some(mix))
--}
--
++    Ok(cfg)
+ }
+ 
  /// The `wall_starts` config value (`crate::wallstart`): `None` / `{}` = off; a dict with any of
- /// `prob`, `stakes`, `antes` ([lo, hi]), `take`, `cap`, `resample`, `seed` (defaults in
- /// `WallCfg::default`).
-@@ -842,9 +719,11 @@ fn decode_action(any: &Bound<'_, PyAny>) -> PyResult<(Action, bool)> {
+@@ -842,9 +733,11 @@ fn decode_action(any: &Bound<'_, PyAny>) -> PyResult<(Action, bool)> {
              Action::Reach(c[0], c[1])
          }
          A_REARRANGE_HAND => {
@@ -16386,7 +16718,7 @@ index 52ac228..36e65bf 100644
          }
          other => {
              return Err(PyValueError::new_err(format!(
-@@ -860,6 +739,7 @@ fn encode_action<'py>(py: Python<'py>, a: &Action) -> PyResult<Bound<'py, PyDict
+@@ -860,6 +753,7 @@ fn encode_action<'py>(py: Python<'py>, a: &Action) -> PyResult<Bound<'py, PyDict
      d.set_item("type", a.type_index())?;
      match a {
          Action::Play(c) | Action::Discard(c) => d.set_item("cards", c.clone())?,
@@ -16394,7 +16726,7 @@ index 52ac228..36e65bf 100644
          Action::Reach(p, s) => {
              d.set_item("cards", vec![*p, *s])?;
              d.set_item("slots", "window")?;
-@@ -1027,17 +907,6 @@ fn info_to_py<'py>(
+@@ -1027,17 +921,6 @@ fn info_to_py<'py>(
      // for a plain episode. The stake of a challenge episode is 1 and its deck the Challenge Deck.
      d.set_item("challenge", env.challenge.map(|c| balatro_engine::challenge::CHALLENGES[c as usize].id))?;
      d.set_item("challenge_index", env.challenge.map_or(-1, |c| c as i32))?;
@@ -16412,7 +16744,7 @@ index 52ac228..36e65bf 100644
      if let Some(s) = step {
          d.set_item("blind_cleared", s.blind_cleared)?;
          if let Some(lp) = &s.last_play {
-@@ -1071,11 +940,15 @@ pub struct BalatroState {
+@@ -1071,11 +954,15 @@ pub struct BalatroState {
      blind_discards: Vec<balatro_engine::card::Card>,
      /// Consecutive move_joker counter (move budget) — part of the env state.
      joker_moves: u32,
@@ -16428,7 +16760,7 @@ index 52ac228..36e65bf 100644
      post_goal_paid: i32,
      /// Build goals: the episode's goal and counters.
      bs: crate::build::BuildState,
-@@ -1151,18 +1024,6 @@ impl BalatroEnv {
+@@ -1151,18 +1038,6 @@ impl BalatroEnv {
          Ok((obs, out.reward, out.terminated, out.truncated, mask, info))
      }
  
@@ -16447,7 +16779,7 @@ index 52ac228..36e65bf 100644
      /// All currently legal actions as action dicts (search / debug).
      fn legal_actions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
          let actions = self.core.legal_actions();
-@@ -1228,10 +1089,14 @@ impl BalatroEnv {
+@@ -1228,10 +1103,14 @@ impl BalatroEnv {
              tag_discovered_bits: self.core.tag_discovered_bits.clone(),
              blind_discards: self.core.blind_discards.clone(),
              joker_moves: self.core.joker_moves,
@@ -16462,7 +16794,7 @@ index 52ac228..36e65bf 100644
              post_goal_paid: self.core.post_goal_paid,
              bs: self.core.bs.clone(),
          }
-@@ -1247,10 +1112,14 @@ impl BalatroEnv {
+@@ -1247,10 +1126,14 @@ impl BalatroEnv {
          self.core.tag_discovered_bits = state.tag_discovered_bits.clone();
          self.core.blind_discards = state.blind_discards.clone();
          self.core.joker_moves = state.joker_moves;
@@ -16477,7 +16809,7 @@ index 52ac228..36e65bf 100644
          self.core.post_goal_paid = state.post_goal_paid;
          self.core.bs = state.bs.clone();
      }
-@@ -1334,7 +1203,12 @@ impl BalatroEnv {
+@@ -1334,7 +1217,12 @@ impl BalatroEnv {
      /// mode deliberately searches the true state (it cheats by design and must
      /// never feed training targets).
      fn determinize(&mut self, seed: u64) {
@@ -16491,7 +16823,7 @@ index 52ac228..36e65bf 100644
      }
  
      /// Number of face-down (hidden-identity) cards currently in hand, and the
-@@ -2052,7 +1926,6 @@ pub struct BalatroVecEnv {
+@@ -2052,7 +1940,6 @@ pub struct BalatroVecEnv {
      bufs: Option<BufSet>,
      /// What-if snapshots (whatif.rs).
      wi: whatif::Store,
@@ -16499,7 +16831,7 @@ index 52ac228..36e65bf 100644
  }
  
  #[pymethods]
-@@ -2075,28 +1948,9 @@ impl BalatroVecEnv {
+@@ -2075,28 +1962,9 @@ impl BalatroVecEnv {
              core: VecCore::new(n, cfg, threads).map_err(PyValueError::new_err)?,
              bufs: None,
              wi: Default::default(),
@@ -16528,7 +16860,7 @@ index 52ac228..36e65bf 100644
      /// set_rung_curriculum(specs, probs): seed a fraction of (auto-)resets from
      /// constructed rung START STATES (reverse curriculum). `specs` is a list of
      /// dicts, each: {kind:'hand'|'shop', jokers:[key,...], hand:[[rank,enh,suit]
-@@ -2175,6 +2029,22 @@ impl BalatroVecEnv {
+@@ -2175,6 +2043,22 @@ impl BalatroVecEnv {
          self.core.n()
      }
  
@@ -16551,7 +16883,7 @@ index 52ac228..36e65bf 100644
      /// set_curriculum(seeds, prob): over-sample `seeds` on auto-reset with
      /// probability `prob` (0..1). Pass [] or prob 0 to disable. Seeds are used
      /// verbatim (str) or mapped from int, same as reset().
-@@ -2267,10 +2137,17 @@ impl BalatroVecEnv {
+@@ -2267,10 +2151,17 @@ impl BalatroVecEnv {
                  items.len()
              )));
          }
@@ -16573,7 +16905,7 @@ index 52ac228..36e65bf 100644
          // Next auto-reset seed plan + rung choice per env, drawn sequentially
          // so the curriculum rotation and RNG are race-free.
          self.core.plan_step();
-@@ -2280,13 +2157,7 @@ impl BalatroVecEnv {
+@@ -2280,13 +2171,7 @@ impl BalatroVecEnv {
              let core = &mut self.core;
              py.allow_threads(|| {
                  core.par_slots(|i, slot, plan, rung, ctx| {
@@ -16588,7 +16920,19 @@ index 52ac228..36e65bf 100644
                      // SAFETY: slot i of every batch array is written by this worker only.
                      let mut m = unsafe { ob.slot(i) };
                      slot.core.fill_obs(&mut m);
-@@ -2327,12 +2198,6 @@ impl BalatroVecEnv {
+@@ -2296,9 +2181,9 @@ impl BalatroVecEnv {
+             core.wall_commit();
+         }
+         // Surface the first error (illegal action) after the parallel pass.
+-        for s in &self.core.slots {
++        for (i, s) in self.core.slots.iter().enumerate() {
+             if let Some(Err(msg)) = &s.last {
+-                return Err(IllegalActionError::new_err(msg.clone()));
++                return Err(IllegalActionError::new_err(format!("env {i}: {msg}")));
+             }
+         }
+         let mut rewards = Vec::with_capacity(n);
+@@ -2327,12 +2212,6 @@ impl BalatroVecEnv {
                      info.set_item("final_restart", res.final_restart)?;
                      info.set_item("final_stake", res.final_stake)?;
                  }
@@ -16601,7 +16945,7 @@ index 52ac228..36e65bf 100644
                  info.set_item("reset_seed", reset_seed)?;
              }
              infos.append(info)?;
-@@ -2404,9 +2269,7 @@ impl BalatroVecEnv {
+@@ -2404,9 +2283,7 @@ impl BalatroVecEnv {
      /// step_arrays(a_type, a_sub, a_ptr, a_tgt, a_ntgt) -> n_finished.
      ///
      /// int64 numpy arrays of shape [N], [N], [N], [N,3], [N] with the
@@ -16612,7 +16956,7 @@ index 52ac228..36e65bf 100644
      /// envs have already auto-reset (their obs row is the new episode's).
      fn step_arrays<'py>(
          &mut self,
-@@ -2444,7 +2307,7 @@ impl BalatroVecEnv {
+@@ -2444,7 +2321,7 @@ impl BalatroVecEnv {
              a_ntgt: k,
          };
          validate_actions(&act, n).map_err(|e| match e {
@@ -16621,7 +16965,7 @@ index 52ac228..36e65bf 100644
              ActionError::Value(m) => PyValueError::new_err(m),
          })?;
          self.bufs.as_ref().unwrap().check_inputs_disjoint(
-@@ -2523,24 +2386,6 @@ impl BalatroVecEnv {
+@@ -2523,24 +2400,6 @@ impl BalatroVecEnv {
          Ok(d)
      }
  
@@ -16646,7 +16990,7 @@ index 52ac228..36e65bf 100644
      /// Per lane, the state of the episode it is playing NOW (after the last step / reset):
      /// dict of int32 arrays `ante`, `stake`, `restart` (the ante the episode was restored at by
      /// wall starts, 0 = a full game) and `goal_reached` (0 / 1). For row bookkeeping (which
-@@ -2586,70 +2431,6 @@ impl BalatroVecEnv {
+@@ -2586,70 +2445,6 @@ impl BalatroVecEnv {
          self.core.slots.iter().map(|s| s.core.seed.clone()).collect()
      }
  
@@ -16717,7 +17061,7 @@ index 52ac228..36e65bf 100644
      // ---- what-if lanes (whatif.rs, docs/SHOP_ORACLE.md) ------------------
  
      /// snapshot(lane) -> handle: copy of the lane's whole env state.
-@@ -2657,6 +2438,32 @@ impl BalatroVecEnv {
+@@ -2657,6 +2452,32 @@ impl BalatroVecEnv {
          whatif::py::snapshot(self, lane)
      }
  
@@ -16750,7 +17094,7 @@ index 52ac228..36e65bf 100644
      /// free_snapshots(handles): drop snapshots (unknown handles are ignored).
      fn free_snapshots(&mut self, handles: Vec<u64>) {
          self.wi.free(&handles)
-@@ -2989,6 +2796,7 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -2989,6 +2810,7 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
      d.set_item("A_REROLL_BOSS", A_REROLL_BOSS)?;
      // env revision 5, reach and capacity (README "Env revision 5: reach and capacity")
      d.set_item("A_REACH", A_REACH)?;
@@ -16758,7 +17102,7 @@ index 52ac228..36e65bf 100644
      d.set_item("REACH_MAX", REACH_MAX)?;
      let x5 = PyDict::new(py);
      for (k, v) in [
-@@ -3013,6 +2821,8 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -3013,6 +2835,8 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
          ("G", X5_G),
          ("G_LEN", X5_G_LEN),
          ("G_REACH_LEFT", X5G_REACH_LEFT),
@@ -16767,7 +17111,7 @@ index 52ac228..36e65bf 100644
          ("G_OUTSIDE", X5G_OUTSIDE),
          ("G_CLIP_HAND", X5G_CLIP_HAND),
          ("G_CLIP_JOKERS", X5G_CLIP_JOKERS),
-@@ -3044,6 +2854,10 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -3044,6 +2868,10 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
          ("ORBITAL_BIG", R5_ORBITAL_BIG),
          ("DECK_MODS_TOTAL", R5_DECK_MODS_TOTAL),
          ("DECK_MODS_OVERFLOW", R5_DECK_MODS_OVERFLOW),
@@ -16778,7 +17122,7 @@ index 52ac228..36e65bf 100644
          ("DISCARD_REMAINING", R5_DISCARD_REMAINING),
          ("DISCARD_AUX", R5_DISCARD_AUX),
          ("TOK_SHOP0", R5T_SHOP0),
-@@ -3074,7 +2888,7 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -3074,7 +2902,7 @@ fn env_spec(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
              "skip_pack",
              "cash_out",
              "end_shop",
@@ -16787,13 +17131,14 @@ index 52ac228..36e65bf 100644
              "reroll_boss",
              "reach",
          ],
-@@ -3103,8 +2917,7 @@ fn balatro_env(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -3103,8 +2931,8 @@ fn balatro_env(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_function(wrap_pyfunction!(env_spec, m)?)?;
      m.add_function(wrap_pyfunction!(subsets_table, m)?)?;
      descriptors::register(m)?;
 -    m.add_function(wrap_pyfunction!(expert_py::expert_param_specs, m)?)?;
 -    m.add_function(wrap_pyfunction!(expert_py::expert_rule_names, m)?)?;
 +    m.add("POLICY_ONLY_ABI", 1u32)?;
++    m.add("STRICT_ACTION_MASKS", true)?;
      m.add("IllegalActionError", py.get_type::<IllegalActionError>())?;
      Ok(())
  }
@@ -16879,10 +17224,10 @@ index 98b6080..186655f 100644
  /// (`front_key` set; the enhancement is its center, `m_*`; shop cards carry no
  /// seal). Zero for every other kind of shop card.
 diff --git a/engine-py/src/obs_v4.rs b/engine-py/src/obs_v4.rs
-index dc61d4d..03628d9 100644
+index dc61d4d..fd2a699 100644
 --- a/engine-py/src/obs_v4.rs
 +++ b/engine-py/src/obs_v4.rs
-@@ -119,7 +119,9 @@ pub fn fill_v4(env: &EnvCore, o: &mut ObsMut<'_>) {
+@@ -119,9 +119,17 @@ pub fn fill_v4(env: &EnvCore, o: &mut ObsMut<'_>) {
          return;
      }
      fill_stickers(env, o);
@@ -16892,8 +17237,16 @@ index dc61d4d..03628d9 100644
 +    }
      fill_g_x(env, o);
      fill_preview_and_pace(env, o);
++    #[cfg(feature="public-aids")]
++    if env.config.public_aids && env.config.preview && g.state == State::SelectingHand
++        && !env.hidden_joker_order() && !g.hand.iter().any(|c| c.face_down)
++        && env.blind_discards.is_empty() && env.config.is_v5() {
++        crate::public_aids::fill(env, o);
++    }
  }
-@@ -454,7 +456,12 @@ fn fill_g_x(env: &EnvCore, o: &mut ObsMut<'_>) {
+ 
+ // ---------------------------------------------------------------------------
+@@ -454,7 +462,12 @@ fn fill_g_x(env: &EnvCore, o: &mut ObsMut<'_>) {
          x[GX_CASTLE_SUIT] = (suit_idx(g.castle_suit.unwrap_or(Suit::Spades)) + 1) as f32 / 4.0;
      }
  
@@ -16907,7 +17260,7 @@ index dc61d4d..03628d9 100644
  
      if !g.no_interest && g.interest_cap > 0.0 {
          let d = g.dollars;
-@@ -544,7 +551,7 @@ fn fill_preview_and_pace(env: &EnvCore, o: &mut ObsMut<'_>) {
+@@ -544,7 +557,7 @@ fn fill_preview_and_pace(env: &EnvCore, o: &mut ObsMut<'_>) {
      pv[PV_REQ_NAN] = req_nan as u8 as f32;
  
      // ---- exact score preview (once, SelectingHand only) ----
@@ -16916,7 +17269,7 @@ index dc61d4d..03628d9 100644
          return;
      }
      // FACE-DOWN RULE shortcut: with a face-down card in hand every subset either
-@@ -559,11 +566,7 @@ fn fill_preview_and_pace(env: &EnvCore, o: &mut ObsMut<'_>) {
+@@ -559,11 +572,7 @@ fn fill_preview_and_pace(env: &EnvCore, o: &mut ObsMut<'_>) {
      PV_BUF.with(|cell| {
          let mut buf = cell.borrow_mut();
          if perm.is_identity() {
@@ -16929,7 +17282,7 @@ index dc61d4d..03628d9 100644
          } else {
              // Window slots != real slots (Cerulean Bell card brought into the
              // window): preview the REAL cards behind every window row. The
-@@ -578,11 +581,7 @@ fn fill_preview_and_pace(env: &EnvCore, o: &mut ObsMut<'_>) {
+@@ -578,11 +587,7 @@ fn fill_preview_and_pace(env: &EnvCore, o: &mut ObsMut<'_>) {
                          .expect("window rows map to valid real subsets")
                  })
                  .collect();
@@ -16942,8 +17295,350 @@ index dc61d4d..03628d9 100644
              buf.resize(N_SUB, PlayPreview::default());
          }
          let mut any_ok = false;
+diff --git a/engine-py/src/packed.rs b/engine-py/src/packed.rs
+index 9b3438c..2dd2e21 100644
+--- a/engine-py/src/packed.rs
++++ b/engine-py/src/packed.rs
+@@ -183,7 +183,7 @@ mod tests {
+         // + revision 5: g_r5 (135) and tok_r5 ((9 + 72) rows x 26)
+         assert_eq!(
+             OBS_F,
+-            2368 + 637 * 12 + 24 + 36 + 20 + 80 + 40 + G_R5_LEN + R5T_ROWS * F_CARD + X5_LEN + G_BUILD_LEN
++            2368 + 637 * F_SUB_PLAY + G_PV_LEN + 36 + 20 + 80 + 40 + G_R5_LEN + R5T_ROWS * F_CARD + X5_LEN + G_BUILD_LEN
+         );
+         assert_eq!(G_BUILD_LEN, 12);
+         // + env revision 5, reach and capacity: x5 = 16 hand rows x 26, 14 joker rows x (16 + 8),
+diff --git a/engine-py/src/public_aids.rs b/engine-py/src/public_aids.rs
+new file mode 100644
+index 0000000..9e09415
+--- /dev/null
++++ b/engine-py/src/public_aids.rs
+@@ -0,0 +1,323 @@
++//! Optional v5 public calculators. No mutation, sampled futures or action override.
++use crate::{
++    core::{EnvCore, ObsMut},
++    obs_v4::lg16,
++    spec::*,
++};
++use balatro_engine::{
++    card::{Card, Enhancement, Seal},
++    preview::{rows_for_hand, SUBSETS},
++};
++
++fn choose(n: usize, k: usize) -> f64 {
++    if k > n {
++        return 0.;
++    }
++    let k = k.min(n - k);
++    (1..=k).fold(1., |v, i| v * (n - k + i) as f64 / i as f64)
++}
++
++// Keep all hits and redraw only misses, without replacement. No information
++// about the top of the deck. The optional horizon includes the first discard.
++fn hit(n: usize, m: usize, k: usize, need: usize, horizon: usize) -> f32 {
++    if need == 0 {
++        return 1.;
++    }
++    let k = k.min(n);
++    if horizon == 0 || need > m || need > k {
++        return 0.;
++    }
++    let den = choose(n, k);
++    let mut total = 0.;
++    for x in k.saturating_sub(n - m)..=m.min(k) {
++        let p = choose(m, x) * choose(n - m, k - x) / den;
++        if x >= need {
++            total += p;
++        } else if horizon > 1 {
++            total += p * hit(n - k, m - x, k - x, need - x, horizon - 1) as f64;
++        }
++    }
++    total.clamp(0., 1.) as f32
++}
++
++// Fixed five-rank run, including A2345. Keep one of each newly found rank.
++// Duplicate hits occupy no permanent slot. Integrate over unordered counts.
++type RunCache = std::collections::HashMap<(usize, usize, usize, [usize; 5]), f32>;
++fn run_chance(n: usize, k: usize, t: usize, mut misses: [usize; 5], cache: &mut RunCache) -> f32 {
++    misses.sort_unstable();
++    let need = misses.iter().filter(|&&m| m > 0).count();
++    if need == 0 {
++        return 1.;
++    }
++    let k = k.min(n);
++    if need > k || t == 0 {
++        return 0.;
++    }
++    let key = (n, k, t, misses);
++    if let Some(&p) = cache.get(&key) {
++        return p;
++    }
++    let other = n - misses.iter().sum::<usize>();
++    let mut sum = 0.;
++    // Each bit is a missing rank collected on this draw. Inclusion-exclusion
++    // counts draws hitting every rank in that subset and none outside it.
++    let full = (1usize << need) - 1;
++    for mask in (if t == 1 { full } else { 0 })..=full {
++        let mut left = misses;
++        let mut ways = 0.;
++        let mut bits = mask;
++        loop {
++            let mut available = other;
++            for i in 0..need {
++                if bits & (1 << i) != 0 {
++                    available += misses[4 - i];
++                }
++                if mask & (1 << i) != 0 {
++                    left[4 - i] = 0;
++                }
++            }
++            let sign = if (mask ^ bits).count_ones() % 2 == 0 {
++                1.
++            } else {
++                -1.
++            };
++            ways += sign * choose(available, k);
++            if bits == 0 {
++                break;
++            }
++            bits = (bits - 1) & mask;
++        }
++        if ways > 0. {
++            sum +=
++                ways * run_chance(n - k, k - mask.count_ones() as usize, t - 1, left, cache) as f64;
++        }
++    }
++    let p = (sum / choose(n, k)).clamp(0., 1.) as f32;
++    cache.insert(key, p);
++    p
++}
++
++fn count(c: &Card, a: &mut [usize; 22]) {
++    if c.enhancement != Enhancement::Stone {
++        a[(c.id - 2) as usize] += 1;
++        a[13 + c.suit as usize] += 1;
++    }
++    let blue = c.seal == Some(Seal::Blue);
++    let gold = c.enhancement == Enhancement::Gold;
++    for (i, b) in [
++        blue,
++        gold,
++        blue || gold,
++        c.enhancement == Enhancement::Steel,
++        c.seal == Some(Seal::Red),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        a[i + 17] += b as usize;
++    }
++}
++
++// Ordinary printed ranks/suits, not joker-adjusted hand classification.
++// Per discard size cache tails for all ranks/suits and required counts.
++pub fn fill(e: &EnvCore, o: &mut ObsMut<'_>) {
++    let g = &e.game;
++    let h = g.hand.len();
++    if h == 0 || h > HAND_WINDOW || !e.hand_perm().is_identity() {
++        return;
++    }
++    let n = g.deck.cards.len();
++    let masks = e.masks();
++    let pv = &mut *o.g_pv;
++    if masks.action_type[A_DISCARD] && n > 0 && g.challenge.is_none() {
++        let serpent = g
++            .blind
++            .as_ref()
++            .and_then(|b| b.boss.as_ref())
++            .is_some_and(|b| b.name == "The Serpent" && !b.disabled);
++        let mut pool = [0; 22];
++        let mut cache = RunCache::new();
++        for c in &g.deck.cards {
++            count(c, &mut pool);
++        }
++        let mut table = [[[[0f32; 6]; 17]; 2]; 5];
++        let mut draws = [0; 5];
++        let horizon = if e.config.draw_lookahead
++            && !serpent
++            && h == g.hand_limit()
++            && !g.hand.iter().any(|c| c.forced_selection)
++        {
++            (g.discards_left as usize).min(3)
++        } else {
++            1
++        };
++        for d in 1..=5.min(h) {
++            let k = if serpent {
++                3
++            } else {
++                g.hand_limit().saturating_sub(h - d)
++            }
++            .min(n);
++            if k > 10 {
++                continue;
++            }
++            draws[d - 1] = k;
++            for (i, &m) in pool.iter().enumerate() {
++                let one = hit(n, m, k, 1, 1);
++                pv[52 + (d - 1) * 22 + i] = one;
++                if i >= 17 {
++                    continue;
++                }
++                for (j, t) in [1, horizon].into_iter().enumerate() {
++                    if j == 1 && horizon == 1 {
++                        continue;
++                    }
++                    table[d - 1][j][i][0] = 1.;
++                    for need in 1..=5 {
++                        table[d - 1][j][i][need] = hit(n, m, k, need, t);
++                    }
++                }
++            }
++        }
++        let forced = g
++            .hand
++            .iter()
++            .enumerate()
++            .fold(0u32, |v, (i, c)| v | ((c.forced_selection as u32) << i));
++        for (i, s) in SUBSETS[..rows_for_hand(h)].iter().enumerate() {
++            let d = s.len as usize;
++            let mask = s.mask();
++            if mask & forced != forced || draws[d - 1] == 0 || d as i32 > masks.select_bounds[1][1]
++            {
++                continue;
++            }
++            let mut kept = [0; 22];
++            for (j, c) in g.hand.iter().enumerate() {
++                if mask & (1 << j) == 0 {
++                    count(c, &mut kept);
++                }
++            }
++            let r = &mut o.sub_play[i * F_SUB_PLAY + 12..(i + 1) * F_SUB_PLAY];
++            r[0] = 1.;
++            r[1] = draws[d - 1] as f32 / 5.;
++            r[2..7].copy_from_slice(&pv[52 + (d - 1) * 22 + 17..52 + d * 22]);
++            // Highest probability for a single fixed target, not a union over targets.
++            for j in 0..=usize::from(horizon > 1) {
++                let base = 7 + j * 4;
++                for target in 0..17 {
++                    let tails = &table[d - 1][j][target];
++                    if target < 13 {
++                        for num in 2usize..=4 {
++                            let p = tails[num.saturating_sub(kept[target])];
++                            r[base + num - 2] = r[base + num - 2].max(p);
++                        }
++                    } else {
++                        r[base + 3] = r[base + 3].max(tails[5usize.saturating_sub(kept[target])]);
++                    }
++                }
++            }
++            if horizon > 1 {
++                r[15] = horizon as f32 / 3.;
++            }
++            for first in 0..10 {
++                let mut misses = [0; 5];
++                let mut possible = true;
++                for (offset, m) in misses.iter_mut().enumerate() {
++                    let rank = (first + offset + 12) % 13;
++                    if kept[rank] == 0 {
++                        *m = pool[rank];
++                        if *m == 0 {
++                            possible = false;
++                            break;
++                        }
++                    }
++                }
++                if !possible {
++                    continue;
++                }
++                r[18] = r[18].max(run_chance(n, draws[d - 1], 1, misses, &mut cache));
++                if horizon > 1 {
++                    r[19] = r[19].max(run_chance(n, draws[d - 1], horizon, misses, &mut cache));
++                }
++            }
++            r[16] = kept[17] as f32 / 10.;
++            r[17] = kept[18] as f32 / 10.;
++        }
++    }
++    // Independent, immediate order searches. Encode layout in destination
++    // order (one-based original slots), score, and cost. No automatic moves.
++    if pv[PV_VALID] == 0. {
++        return;
++    }
++    if masks.action_type[A_REARRANGE_HAND] {
++        // Evaluate every valid hand subset under its own best arrangement.
++        // Recover the permutation for the highest reachable score first.
++        let mut search = Vec::new();
++        g.preview_subset_list_best_order(&SUBSETS[..rows_for_hand(h)], &mut search);
++        let mut plays: Vec<_> = search
++            .iter()
++            .enumerate()
++            .filter(|(_, p)| p.valid && !p.score.is_nan())
++            .map(|(i, p)| (i, p.score))
++            .collect();
++        plays.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
++        let mut evals = plays.len() as u32; // subset count plus order recovery work
++        for &(i, _) in &plays {
++            let pos = SUBSETS[i].to_vec();
++            if let Some(x) = g.best_card_order(&pos) {
++                evals += x.evals;
++                let Some(order) = g.card_order_permutation(&pos, &x.order) else {
++                    continue;
++                };
++                let mut tmp = order.clone();
++                let mut swaps = 0;
++                for j in 0..h {
++                    while tmp[j] != j {
++                        let k = tmp[j];
++                        tmp.swap(j, k);
++                        swaps += 1;
++                    }
++                }
++                if swaps + e.hand_moves > e.config.hand_move_budget {
++                    continue;
++                }
++                let best = x.preview.score;
++                pv[24] = 1.;
++                pv[25] = lg16(best);
++                pv[26] = swaps as f32 / 10.;
++                for (j, &v) in order.iter().enumerate() {
++                    pv[28 + j] = (v + 1) as f32 / 10.;
++                }
++                break;
++            }
++        }
++        pv[27] = lg16(evals as f64);
++    }
++    if masks.action_type[A_MOVE_JOKER] && g.jokers.len() <= 10 && !g.jokers.iter().any(|j| j.pinned)
++    {
++        if let Some(x) = g.best_joker_order_for_hand_with(120) {
++            pv[41] = lg16(x.evals as f64);
++            if x.moves + e.joker_moves as usize <= e.config.move_budget as usize {
++                pv[38] = 1.;
++                pv[39] = lg16(x.value);
++                pv[40] = x.moves as f32 / 10.;
++                for (j, &v) in x.order.iter().enumerate() {
++                    pv[42 + j] = (v + 1) as f32 / 10.;
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn exact_draws() {
++    let mut cache = RunCache::new();
++    assert!((run_chance(4, 2, 1, [1, 1, 0, 0, 0], &mut cache) - 1. / 6.).abs() < 1e-6);
++    assert!((run_chance(4, 2, 2, [1, 1, 0, 0, 0], &mut cache) - 2. / 3.).abs() < 1e-6);
++    assert!((run_chance(5, 3, 1, [2, 2, 0, 0, 0], &mut cache) - 0.8).abs() < 1e-6);
++    assert!((hit(37, 1, 5, 1, 1) - 5. / 37.).abs() < 1e-6);
++    assert!((hit(37, 2, 5, 1, 1) - (1. - 32. * 31. / (37. * 36.))).abs() < 1e-6);
++    assert_eq!(hit(4, 2, 2, 2, 1), 1. / 6.);
++    // Both hits in first pair, two misses, or a hit then a 1/2 redraw.
++    assert!((hit(4, 2, 2, 2, 2) - 2. / 3.).abs() < 1e-6);
++}
 diff --git a/engine-py/src/spec.rs b/engine-py/src/spec.rs
-index ace315c..265e360 100644
+index ace315c..e8d97e4 100644
 --- a/engine-py/src/spec.rs
 +++ b/engine-py/src/spec.rs
 @@ -239,10 +239,7 @@ pub const GID_PACK: usize = 3;
@@ -16967,6 +17662,24 @@ index ace315c..265e360 100644
  /// Pay $10 and redraw the ante's boss (the blind-select screen's Reroll Boss
  /// button; Director's Cut once per ante, Retcon unlimited). Takes no
  /// arguments. Always masked below obs_version 5.
+@@ -312,7 +309,7 @@ pub const SP_CLEARS: usize = 8; // round chips + score >= blind chips
+ pub const SP_REJECTED: usize = 9; // boss rejects the play (Eye/Mouth/Psychic)
+ pub const SP_LUCK: usize = 10; // a luck draw was requested (real score may differ)
+ pub const SP_OX_ZEROES: usize = 11; // The Ox: dollars set to 0
+-pub const F_SUB_PLAY: usize = 12;
++pub const F_SUB_PLAY: usize = if cfg!(feature="public-aids") { 32 } else { 12 };
+ 
+ /// `g_pv` columns (global preview / pace block).
+ pub const PV_VALID: usize = 0; // SelectingHand and >= 1 row has SP_OK
+@@ -339,7 +336,7 @@ pub const PV_JOKER_MOVES: usize = 17; // consecutive move_joker actions /4 (MOVE
+ pub const PV_OVERFLOW: usize = 18; // a score-like value was NaN or > 1e300 (the log columns saturate)
+ pub const PV_REQ_NAN: usize = 19; // a blind requirement of this ante is NaN (ante >= 39: never clearable)
+ pub const PV_NAN_SCORE: usize = 20; // some previewed play scores NaN (inf * 0): playing it poisons the round
+-pub const G_PV_LEN: usize = 24; // 21..23 reserved zeros
++pub const G_PV_LEN: usize = if cfg!(feature="public-aids") { 162 } else { 24 }; // 21..23 reserved zeros
+ 
+ /// `shop_x` / `pack_x`: per shop / pack row holding a JOKER.
+ pub const SX_ETERNAL: usize = 0;
 @@ -439,10 +436,17 @@ pub const R5_ORBITAL_SMALL: usize = R5_BOSS_REROLL_AVAIL + 1; // one-hot 12 (HAN
  pub const R5_ORBITAL_BIG: usize = R5_ORBITAL_SMALL + 12; // one-hot 12: the Big blind's
  pub const R5_DECK_MODS_TOTAL: usize = R5_ORBITAL_BIG + 12; // log2(1 + modified cards in the unseen pool) / 8
@@ -20065,10 +20778,20 @@ index 31b9dfe..9462a6f 100644
 -    assert_eq!(moves, 0);
  }
 diff --git a/engine-py/tests/goal.rs b/engine-py/tests/goal.rs
-index 0e57ac9..19663e2 100644
+index 0e57ac9..99e32ed 100644
 --- a/engine-py/tests/goal.rs
 +++ b/engine-py/tests/goal.rs
-@@ -243,6 +243,126 @@ fn walk(cfg: EnvConfig, seed: u64) -> (EnvCore, Walk) {
+@@ -9,7 +9,8 @@
+ use balatro_engine::game::State;
+ use balatro_engine::hand_eval::HAND_TYPES;
+ use balatro_env::core::{
+-    mix_choice, mix_goal, seed_from_int, Action, EnvConfig, EnvCore, StepOut, UnlockMode, MIX_SALT_STAKE,
++    mix_choice, mix_goal, seed_from_int, Action, EnvConfig, EnvCore, Masks, StepOut, UnlockMode,
++    MIX_SALT_STAKE,
+ };
+ use balatro_env::packed::*;
+ use balatro_env::spec::{G_ANTE, G_WIN_ANTE};
+@@ -243,6 +244,126 @@ fn walk(cfg: EnvConfig, seed: u64) -> (EnvCore, Walk) {
      (e, w)
  }
  
@@ -20195,6 +20918,73 @@ index 0e57ac9..19663e2 100644
  #[test]
  fn goal_3_ends_right_after_the_ante_3_boss_with_the_win_bonus() {
      for seed in [5u64, 6, 7] {
+@@ -801,3 +922,66 @@ fn vec_outputs_label_finished_episodes_with_their_goal() {
+     assert!(finished >= 12);
+     assert!(goals_seen.len() >= 2, "{goals_seen:?}");
+ }
++
++#[test]
++fn blue_gold_terminal_only_reward_contract_and_reset() {
++    let mut cfg = EnvConfig::default().with_obs_version(5);
++    cfg.deck = 1; // Blue Deck
++    cfg.stake = 8; // Gold Stake
++    cfg.unlock_mode = UnlockMode::Full;
++    cfg.endless = false;
++    cfg.reward.blind_base = 0.0;
++    cfg.reward.blind_scale_with_ante = false;
++    cfg.reward.boss_extra = 0.0;
++    cfg.reward.ante_clear = 0.0;
++    cfg.reward.position_clear = 0.0;
++    cfg.reward.win_bonus = 1.0;
++    cfg.reward.loss_frac_scale = 0.0;
++    cfg.reward.loss_fixed = Some(-1.0);
++    cfg.reward.score_coef = 0.0;
++    cfg.reward.money_coef = 0.0;
++    cfg.reward.deck_quality_coef = 0.0;
++    cfg.reward.step_penalty = 0.0;
++    cfg.reward.post_goal_ante = 0.0;
++    cfg.reward.margin_coef = 0.0;
++    cfg.reward.margin_decades = 1.0;
++
++    let mut e = EnvCore::new(cfg);
++    e.reset(&seed_from_int(5));
++    let mut total = 0.0;
++    let mut steps = 0usize;
++    let mut nonterminal = 0usize;
++    let mut terminal_reward = None;
++    while !e.done {
++        steps += 1;
++        assert!(steps < 10_000, "scripted run did not terminate");
++        let a = scripted(&mut e);
++        let out = e.step(&a).unwrap();
++        assert!(!out.truncated, "step cap hit at step {steps}");
++        total += out.reward;
++        if out.terminated {
++            assert!(out.blind_cleared, "the win must terminate on the boss clear");
++            assert_eq!(out.reward, 1.0);
++            assert_eq!(e.game.ante, 9);
++            assert!(e.game.won && e.goal_reached);
++            terminal_reward = Some(out.reward);
++        } else {
++            assert_eq!(out.reward, 0.0, "non-terminal step {steps} paid shaping");
++            nonterminal += 1;
++        }
++    }
++    assert!(nonterminal > 0);
++    assert_eq!(terminal_reward, Some(1.0));
++    assert_eq!(total, 1.0);
++    assert!(e.done);
++    assert_eq!(e.masks(), Masks::default());
++    assert!(e.legal_actions().is_empty());
++
++    e.reset("NEWGAME");
++    assert!(!e.goal_reached);
++    assert!(!e.done);
++    assert_eq!(e.ante_paid, 0);
++    assert_eq!(e.position_paid, 0);
++    assert_eq!(e.post_goal_paid, 0);
++    assert!(!e.legal_actions().is_empty());
++}
 diff --git a/engine-py/tests/golden_digest.rs b/engine-py/tests/golden_digest.rs
 index b32083c..68d3e15 100644
 --- a/engine-py/tests/golden_digest.rs
@@ -20237,6 +21027,87 @@ index b32083c..68d3e15 100644
      // reroll too, from revision 5).
      let used: Vec<usize> = if version >= 5 { (0..=15).chain([17]).collect() } else { (0..=15).collect() };
      for t in used {
+diff --git a/engine-py/tests/hand_size_zero.rs b/engine-py/tests/hand_size_zero.rs
+index ce63425..71013f8 100644
+--- a/engine-py/tests/hand_size_zero.rs
++++ b/engine-py/tests/hand_size_zero.rs
+@@ -65,11 +65,10 @@ fn a_negative_hand_size_is_paid_back_by_plain_arithmetic() {
+ 
+ /// A Mega Arcana pack at a hand size of 2 whose cards all need hand targets: after The Hanged Man destroys
+ /// both dealt cards (the hand is empty, the limit is 2, `can_skip_booster` is false in the real game) no pick
+-/// is legal either. The real game soft-locks there; the env must never offer an empty mask, so the skip
+-/// stays legal when nothing else is.
+-#[test]
+-fn an_open_pack_always_leaves_a_legal_action() {
+-    let mut e = env();
++/// is legal either. Keep the real skip rule; fail the step instead of inventing a move.
++fn stuck_pack_fixture() -> EnvCore {
++    let mut e = EnvCore::new(EnvConfig::default().with_obs_version(5));
++    e.reset("HANDSIZE0");
+     e.game.hand_size = 2;
+     e.game.tag_small = "tag_charm".to_string();
+     e.step(&Action::SkipBlind).unwrap();
+@@ -89,16 +88,55 @@ fn an_open_pack_always_leaves_a_legal_action() {
+     let m = e.masks();
+     assert!(m.action_type[A_SKIP_PACK], "a dealt hand: the pack can be skipped");
+     assert!(m.pack_pick[0]);
+-    e.step(&Action::PickPackCard(0, vec![0, 1])).unwrap();
++    e
++}
++
++#[test]
++fn empty_mask_is_an_error_unless_already_at_step_cap() {
++    let mut e = stuck_pack_fixture();
++    let pick = Action::PickPackCard(0, vec![0, 1]);
++    let mut capped = e.clone();
++    capped.config.max_steps = capped.steps + 1;
++    let out = capped.step(&pick).unwrap();
++    assert!(out.truncated && !out.terminated && capped.done);
++    let error = e.step(&pick).expect_err("uncapped stall must fail");
++    assert!(error.contains("empty action mask") && error.contains("PackOpen"));
++    assert!(!e.done);
+     assert_eq!(e.game.state, State::PackOpen);
+     assert!(e.game.hand.is_empty());
+     assert!(!e.game.can_skip_pack(), "the real game greys the skip button here");
+     let m = e.masks();
+     assert!(!m.pack_pick.iter().any(|&b| b), "every card left needs a hand target");
+-    assert!(e.has_legal_action(), "the env keeps an escape where the real game would soft-lock");
+-    assert!(m.action_type[A_SKIP_PACK]);
+-    e.step(&Action::SkipPack).unwrap();
+-    assert_eq!(e.game.state, State::BlindSelect);
++    assert!(!e.has_legal_action() && !m.action_type[A_SKIP_PACK]);
++    assert!(e.legal_actions().is_empty());
++}
++
++#[test]
++fn empty_mask_batch_has_no_fake_episode_or_reset() {
++    use balatro_env::vecenv::{ActionsIn, OutBufs, StepError, VecCore};
++    let e = stuck_pack_fixture();
++    let mut v = VecCore::new(2, e.config.clone(), Some(1)).unwrap();
++    v.reset_all(&["LIVE".into(), "PACK".into()]);
++    v.slots[1].masks = e.masks();
++    v.slots[1].core = e;
++    let mut out = OutBufs::new(2);
++    let mut types = [A_SELECT_BLIND as i64, A_PICK_PACK_CARD as i64];
++    let step = |v: &mut VecCore, types: &[i64], out: &mut OutBufs| {
++        v.step_arrays(&ActionsIn { a_type: types, a_sub: &[0,0], a_ptr: &[0,0],
++            a_tgt: &[-1,-1,-1,0,1,-1], a_ntgt: &[0,2] }, &out.ptrs())
++    };
++    let StepError::Illegal {env, msg} = step(&mut v, &types, &mut out).unwrap_err();
++    assert_eq!(env, 1);
++    assert!(msg.contains("empty action mask"));
++    assert_eq!(v.slots[1].core.game.state, State::PackOpen);
++    assert_eq!((out.reward[1], out.truncated[1], out.terminated[1], out.fallback[1]), (0.,0,0,0));
++    // Subsequent preflight must reject this already empty row before touching a sibling.
++    let before = v.slots[0].core.steps;
++    types[0] = A_PLAY as i64;
++    let StepError::Illegal {env, msg} = step(&mut v, &types, &mut out).unwrap_err();
++    assert_eq!(env, 1);
++    assert!(msg.contains("empty action mask"));
++    assert_eq!(v.slots[0].core.steps, before);
+ }
+ 
+ /// Random legal play from states with a hand size around zero (negative-edition Stuntmen, Merry Andy,
 diff --git a/engine-py/tests/handwindow.rs b/engine-py/tests/handwindow.rs
 index 64068bc..74bd269 100644
 --- a/engine-py/tests/handwindow.rs
@@ -20550,10 +21421,10 @@ index 0000000..a9969ce
 +}
 diff --git a/engine-py/tests/manual_order.rs b/engine-py/tests/manual_order.rs
 new file mode 100644
-index 0000000..f0251c0
+index 0000000..265ca24
 --- /dev/null
 +++ b/engine-py/tests/manual_order.rs
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,164 @@
 +use balatro_engine::card::Enhancement;
 +use balatro_env::core::{Action, EnvConfig, EnvCore};
 +use balatro_env::spec::*;
@@ -20651,6 +21522,50 @@ index 0000000..f0251c0
 +    e.step(&Action::Discard(vec![0])).unwrap();
 +    assert!(e.masks().action_type[A_REARRANGE_HAND]);
 +    assert!(e.masks().action_type[A_MOVE_JOKER]);
++}
++
++#[test]
++fn pack_swap_requires_a_dealt_hand_and_preserves_forced_card_and_budget() {
++    use balatro_engine::game::State;
++    for tag in ["tag_charm", "tag_ethereal"] {
++        let mut cfg = EnvConfig::default().with_obs_version(5);
++        cfg.hand_move_budget = 1;
++        let mut e = EnvCore::new(cfg);
++        e.reset("PACKORD");
++        e.game.tag_small = tag.into();
++        e.step(&Action::SkipBlind).unwrap();
++        assert_eq!(e.game.state, State::PackOpen);
++        assert!(e.game.can_rearrange_hand());
++        let swap = Action::RearrangeHand(0, 1);
++        for case in 0..5 {
++            let mut bad = e.clone();
++            match case {
++                0 => bad.game.pack.as_mut().unwrap().hand_dealt = false,
++                1 => bad.game.pack.as_mut().unwrap().kind = "Celestial",
++                2 => bad.game.hand.truncate(1),
++                3 => bad.game.hand.clear(),
++                _ => bad.config.hand_move_budget = 0,
++            }
++            assert!(!bad.masks().action_type[A_REARRANGE_HAND]);
++            assert!(bad.validate(&swap).is_err());
++        }
++        e.game.hand[0].forced_selection = true;
++        assert!(e.legal_actions().contains(&swap));
++        assert!(e.obs_masks().action_type[A_REARRANGE_HAND]);
++        assert_eq!(e.obs().x5[X5_G + X5G_HAND_LEFT], 1.);
++        assert!(e.validate(&Action::RearrangeHand(0, 0)).is_err());
++        assert!(e.validate(&Action::RearrangeHand(0, e.game.hand.len())).is_err());
++        let (out, post) = e.step_masked(&swap, None).unwrap();
++        assert!(out.last_play.is_none() && !out.truncated && !out.terminated);
++        assert_eq!(e.game.state, State::PackOpen);
++        assert!(post.card_forced[1] && !post.card_forced[0]);
++        for t in [A_PLAY, A_DISCARD, A_REACH, A_REARRANGE_HAND] {
++            assert!(!post.action_type[t]);
++        }
++        assert_eq!(e.obs().x5[X5_G + X5G_HAND_LEFT], 0.);
++        assert_eq!(e.obs().x5[X5_G + X5G_HAND_MOVED], 1.);
++        assert!(e.step(&swap).is_err());
++    }
 +}
 +
 +#[test]
@@ -20846,6 +21761,120 @@ index f616b44..78bb5d1 100644
 -    // ante — never per step or per blind selection (that cost 4x the env time).
 -    assert!((searches as f64) < 0.10 * steps as f64, "macro search too frequent: {searches} / {steps}");
  }
+diff --git a/engine-py/tests/public_aids.rs b/engine-py/tests/public_aids.rs
+new file mode 100644
+index 0000000..02343d9
+--- /dev/null
++++ b/engine-py/tests/public_aids.rs
+@@ -0,0 +1,108 @@
++#![cfg(feature = "public-aids")]
++use balatro_engine::card::{Enhancement, Seal};
++use balatro_env::core::{Action, EnvConfig, EnvCore};
++use balatro_env::spec::*;
++
++fn start(skip: bool) -> EnvCore {
++    let mut c = EnvConfig::default().with_obs_version(5);
++    c.move_budget = 8;
++    c.hand_move_budget = 8;
++    c.public_aids = true;
++    c.live_progress = 0.05;
++    c.reward.position_clear = 0.05;
++    c.reward.blind_base = 0.;
++    c.reward.boss_extra = 0.;
++    c.reward.loss_fixed = Some(-1.);
++    let mut e = EnvCore::new(c);
++    e.reset("PUBLIC5");
++    if skip {
++        e.game.tag_small = "tag_investment".into();
++        assert_eq!(e.step(&Action::SkipBlind).unwrap().reward, 0.);
++    }
++    e.step(&Action::SelectBlind).unwrap();
++    e
++}
++
++#[test]
++fn no_lookahead_by_default_no_order_leak_no_mutation() {
++    let mut e = start(false);
++    e.game.deck.cards[0].seal = Some(Seal::Blue);
++    e.game.deck.cards[0].enhancement = Enhancement::Gold;
++    let n = e.game.deck.cards.len() as f32;
++    let obs = e.obs();
++    let row = obs
++        .sub_play
++        .chunks_exact(F_SUB_PLAY)
++        .find(|r| r[13] == 1.)
++        .unwrap();
++    for i in [14, 15, 16] {
++        assert!((row[i] - 5. / n).abs() < 1e-6);
++    }
++    assert!(obs
++        .sub_play
++        .chunks_exact(F_SUB_PLAY)
++        .all(|r| r[23..28] == [0.; 5]));
++    e.game.deck.cards.reverse();
++    assert_eq!(obs.sub_play, e.obs().sub_play);
++    assert_eq!(obs.g_pv, e.obs().g_pv);
++    e.config.draw_lookahead = true;
++    e.game.discards_left = 3;
++    let a = e.obs();
++    assert!(a
++        .sub_play
++        .chunks_exact(F_SUB_PLAY)
++        .any(|r| r[27] > 0. && r[26] > r[22]));
++    e.game.hand[0].face_down = true;
++    let hidden = e.obs();
++    assert!(hidden.g_pv[24..].iter().all(|x| *x == 0.));
++    assert!(hidden
++        .sub_play
++        .chunks_exact(F_SUB_PLAY)
++        .all(|r| r[12..] == [0.; 20]));
++    e.game.hand[0].face_down = false;
++    e.blind_discards.push(e.game.hand[0]);
++    assert!(e.obs().g_pv[24..].iter().all(|x| *x == 0.));
++}
++
++#[test]
++fn real_progress_only() {
++    for skip in [true, false] {
++        let mut e = start(skip);
++        let req = e.game.blind.as_ref().unwrap().chips;
++        let a = e.step(&Action::Play(vec![0])).unwrap();
++        assert!(a.reward > 0. && (a.reward - 0.05 * e.game.chips / req).abs() < 1e-8);
++        assert_eq!(e.step(&Action::RearrangeHand(0, 1)).unwrap().reward, 0.);
++        let mut lost = a.reward;
++        while !e.done {
++            lost += e.step(&Action::Play(vec![0])).unwrap().reward;
++        }
++        assert!(lost > -1. && lost < -0.95);
++        let mut e = start(skip);
++        e.game.blind.as_mut().unwrap().chips = 1.;
++        let clear = e.step(&Action::Play(vec![0])).unwrap();
++        assert!(clear.blind_cleared && (clear.reward - 0.1).abs() < 1e-9);
++        let mut e = start(skip);
++        e.position_paid = 3;
++        e.game.blind.as_mut().unwrap().chips = 1.;
++        assert_eq!(e.step(&Action::Play(vec![0])).unwrap().reward, 0.);
++    }
++}
++
++#[test]
++fn order_search_observes_without_moving() {
++    let mut e = start(false);
++    e.game.debug_add_joker("j_joker", None);
++    e.game.debug_add_joker("j_blueprint", None);
++    let ids = e.game.hand.iter().map(|c| c.sort_id).collect::<Vec<_>>();
++    let a = e.obs();
++    assert_eq!((a.g_pv[24], a.g_pv[38]), (1., 1.));
++    assert!(a.g_pv[39] > a.g_pv[PV_BEST_L_SCORE]);
++    assert_eq!(a.g_pv[42], 0.2);
++    assert_eq!(e.game.jokers[0].kind.key(), "j_joker");
++    assert_eq!(
++        e.game.hand.iter().map(|c| c.sort_id).collect::<Vec<_>>(),
++        ids
++    );
++    e.game.blind.as_mut().unwrap().key = "bl_final_acorn".into();
++    assert!(e.obs().g_pv[24..].iter().all(|x| *x == 0.));
++}
 diff --git a/engine-py/tests/rev5_card_order.rs b/engine-py/tests/rev5_card_order.rs
 index ee36289..97d9823 100644
 --- a/engine-py/tests/rev5_card_order.rs

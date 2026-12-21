@@ -41,6 +41,20 @@ def test_wait_counts_toward_deadline_and_spikes_reset_admission(job):
         train.supervise(job.root, job.now+180, [10,11])
 
 
+def test_rules_adaptive_is_opt_in_and_keeps_controls(job):
+    default = train.cold_command(job.root)
+    assert "--descriptors" not in default
+    assert train.cold_command(job.root, descriptors=True) == default + ["--descriptors"]
+    assert train.supervise(job.root, job.now+180, [10,11], descriptors=True, adaptive=True) == 0
+    _, cmd, env, _ = job.launches[0]
+    assert "--descriptors" in cmd and env["BALATRO_QUIET_START"] == "1"
+    assert json.loads((job.root/"session.json").read_text())["adaptive"] is True
+    limit = train.pace.local_limit
+    assert [limit(t, True, 100) for t in (70,75,78,81)] == [.26,.06,.03,.03]
+    assert limit(70, True, 0) == .12
+    assert [limit(t, False, 100) for t in (70,75)] == [.05,.03]
+
+
 def test_no_restart_after_heat_or_stalled_cooling(job):
     job.temp=lambda: 95.05 if job.launches else 70
     assert job.run()==1 and len(job.launches)==1
@@ -65,3 +79,34 @@ def test_archived_supervisor_cannot_launch(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         walter_night.main()
     assert exc.value.code == 2 and not target.exists()
+
+def test_full_speed_is_unpaced_and_keeps_supervisor(job):
+    t0 = job.now
+    assert train.supervise(job.root, t0+180, [4,5,6,7,8,9,10,11], full_speed=True) == 0
+    (start, cmd, env, remaining), = job.launches
+    assert start == t0 and "BALATRO_QUIET_START" not in env
+    session = json.loads((job.root/"session.json").read_text())
+    assert session["full_speed"] is True and session["mode"] == "full"
+    plan = json.loads((job.root/"plan.json").read_text())
+    assert plan["full_speed"] is True and plan["active_limit"] == 1.0
+    assert plan["admission_seconds"] == 0 and plan["cpus"] == [4,5,6,7,8,9,10,11]
+    code = (job.root/"code/train_v3.py").read_text(encoding="utf8")
+    assert "from night_pace import FullPace as Pace" in code
+    assert json.loads((job.root/"exit.json").read_text())["state"] == "deadline"
+    with pytest.raises(ValueError):
+        train.supervise(job.root, job.now+180, [10,11], full_speed=True, adaptive=True)
+
+
+def test_full_speed_admits_busy_but_cool_and_waits_for_memory(job, monkeypatch):
+    busy = dict(cpu_c=84, gpu_c=55, gpu_pct=80, zone="test",
+                ram_gib=4, vram_gib=5, commit_gib=8, disk_gib=50, ac=True)
+    monkeypatch.setattr(train.host, "resources", lambda *_: busy)
+    assert train.enough(busy) is False and train.enough(busy, full_speed=True) is True
+    t0 = job.now
+    assert train.supervise(job.root, t0+180, [10,11], full_speed=True) == 0
+    assert len(job.launches) == 1 and job.launches[0][0] == t0
+    monkeypatch.setattr(train.host, "resources", lambda *_: dict(busy, ram_gib=1.2))
+    other = job.root.with_name("bg-local-lowram")
+    assert train.supervise(other, job.now+180, [10,11], full_speed=True) == 0
+    assert len(job.launches) == 1
+    assert json.loads((other/"exit.json").read_text())["state"] == "deadline"

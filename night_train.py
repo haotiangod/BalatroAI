@@ -62,7 +62,7 @@ def insert(src,old,new):
     return src.replace(old,new)
 
 
-def prepare(root):
+def prepare(root, *, full=False):
     local_checkpoint(root)
     code=root/"code"
     code.mkdir(parents=True, exist_ok=True)
@@ -71,7 +71,7 @@ def prepare(root):
         shutil.copy2(ep/name,code/name)
     shutil.copy2(Path(__file__).with_name("night_pace.py"),code/"night_pace.py")
     shutil.copy2(Path(__file__).with_name("policy_audit.py"),code/"policy_audit.py")
-    for name in ("self_branch.py", "branch_budget.py"):
+    for name in ("self_branch.py", "branch_budget.py", "episode_meter.py"):
         shutil.copy2(Path(__file__).with_name(name), code/name)
     tr=(ep/"train_v3.py").read_text(encoding="utf8")
     gu=(ep/"graph_update.py").read_text(encoding="utf8")
@@ -89,8 +89,8 @@ def prepare(root):
     tr=insert(tr, "    return ap\n",
         "    ap.add_argument('--self-branch-weight', type=float, default=None)\n"
         "    return ap\n")
-    tr=insert(tr, "    args = build_parser().parse_args()",
-        "    args = build_parser().parse_args()\n"
+    tr=insert(tr, "    args = resolve_env_args(args)",
+        "    args = resolve_env_args(args)\n"
         "    from policy_audit import audit_config, require_night_parent, require_same_experiment\n"
         "    violations = audit_config(vars(args))\n"
         "    if violations or args.init_model or not args.p1_enabled:\n"
@@ -106,6 +106,8 @@ def prepare(root):
         "        check_origin(args.run_dir, saved)\n"
         "        require_same_experiment(saved, args.p1_action_family, args.p1_zero_time_moves,\n"
         "                                args.self_branch_weight, json.loads(args.env_json).get('observe_last_tarot_planet', False))\n"
+        "        for key in ('env_json','gamma','gae_lambda','p1_reset_on_phase_change','p1_phase_lambdas','descriptors'):\n"
+        "            if saved.get(key) != vars(args).get(key): raise ValueError(f'Changed resume option {key}')\n"
         "    if be.POLICY_ONLY_ABI != POLICY_ONLY_ABI:\n"
         "        raise SystemExit('Mismatched policy-only engine and trainer')")
     tr=insert(tr,"    while global_step < args.total_steps:",
@@ -118,6 +120,19 @@ def prepare(root):
         "        branches = BranchFeedback(run_dir, args.seed, args.self_branch_weight)\n"
         "    start_step = global_step\n"
         "    while global_step < args.total_steps and not pace.finished():")
+    tr=insert(tr, "    stats = EpisodeStats(N)",
+        "    stats = EpisodeStats(N)\n"
+        "    from episode_meter import EpisodeMeter\n"
+        "    meter = EpisodeMeter(run_dir, N) if env_cfg.get('public_aids') else None")
+    tr=insert(tr, "            eligible = voucher_rows(type_mask_host, shop_mask_host)",
+        "            if meter is not None: meter.before(obs_host, a_t)\n"
+        "            eligible = voucher_rows(type_mask_host, shop_mask_host)")
+    tr=insert(tr, "            done = stats.step(arrays)",
+        "            done = stats.step(arrays)\n"
+        "            if meter is not None: meter.after(global_step + N, arrays, done)")
+    tr=insert(tr, "        m = stats.means()",
+        "        if meter is not None: meter.flush()\n"
+        "        m = stats.means()")
     tr=insert(tr, "        moves.begin_update()",
         "        moves.begin_update()\n"
         "        if branches is not None: branches.begin(T, N, global_step)")
@@ -162,6 +177,10 @@ def prepare(root):
         '        save("final_model.pt", with_optim=False, averaged=True)\n'
         '    else:\n'
         '        log("[quiet] no completed update in this window (or STOP); final checkpoints not written")')
+    if full:
+        tr=insert(tr, "    from night_pace import Pace",
+                  "    from night_pace import FullPace as Pace")
+        tr=tr.replace("[quiet]", "[full]")
     for name,s in (("train_v3.py",tr),("graph_update.py",gu)):
         compile(s,name,"exec")
         (code/name).write_text(s,encoding="utf8")

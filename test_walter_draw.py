@@ -7,6 +7,20 @@ import torch
 from walter_draw import DIM, JOINT_DIM, encode, features, joint_features, query
 
 
+def test_gold_blue_and_overlap_are_public_counts_only():
+    # One Gold, one Blue, one card with both, and 34 ordinary cards.
+    info = dict(why=None, total=37, n=[1,2,3,4,5], serpent=False, cards=[
+        [2,0,7,0,0,0,1], [3,0,0,0,3,0,1], [4,0,7,0,3,0,1], [5,0,0,0,0,0,34]])
+    for k in range(1, 6):
+        for attr in (dict(enhancement="gold"), dict(seal="blue")):
+            q = query(info, k, **attr)
+            assert q["matches"] == 2
+            assert q["hit"] == pytest.approx(1 - (37-k)*(36-k)/(37*36))
+        both = query(info, k, enhancement="gold", seal="blue")
+        assert both["matches"] == 1 and both["hit"] == pytest.approx(k/37)
+    assert query({"why": "hidden"}, 5, seal="blue") == {"why": "hidden"}
+
+
 def fixture():
     return dict(why=None, total=6, n=[1, 2, 3, 4, 5], serpent=False, cards=[
         [14, 0, 5, 1, 2, 7, 2],

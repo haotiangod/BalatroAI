@@ -198,6 +198,17 @@ def duty(temp,util,power,cpu=None):
     return max(.04,base)
 
 
+def local_limit(cpu, adaptive, elapsed):
+    """Keep the quiet profile by default. Ramp only when cool, never change trip points."""
+    if not adaptive:
+        return .05 if cpu < 75 else .03
+    if cpu >= 78:
+        return .03
+    if cpu >= 75:
+        return .06
+    return .12 if elapsed < 90 else .26
+
+
 def update_speed(rows, counts, elapsed, learn, play_rest, learn_rest):
     nonmove = rows - counts[0] - counts[2] - counts[4]
     active = elapsed - play_rest - learn_rest
@@ -230,11 +241,14 @@ class Pace:
         self.durations=[]
         self.duration=int(os.environ["NIGHT_SECONDS"])
         self.session=root/"session.json"
+        self.adaptive=False
+        self.ramp_start=time.monotonic()
         self.start=None
         self.end=None
         if self.session.exists():
             d=json.loads(self.session.read_text(encoding="utf8"))
             self.start=d["start"]
+            self.adaptive=d.get("adaptive") is True
             self.end=d["deadline"]
             self.last_hour=int((time.time()-self.start)//3600)
         self.last=time.monotonic()
@@ -259,7 +273,7 @@ class Pace:
         self.last_cpu_hot=cpu_c>=89
         self.fraction=duty(t,self.util,self.power,cpu_c)
         if self.quiet:
-            self.fraction=min(self.fraction, .05 if cpu_c<75 else .03)
+            self.fraction=min(self.fraction, local_limit(cpu_c, self.adaptive, now-self.ramp_start))
         previous=self.cooling
         self.cooling=t>=60 or (previous and t>54) or self.cpu_cooling
         if self.cooling!=previous or self.cpu_cooling!=cpu_cool_prev:
@@ -370,3 +384,81 @@ class Pace:
         write(self.root/"status.json",dict(updated=stamp(time.time()),pid=os.getpid(),
               step=step,seconds_per_update=round(duration,2),deadline=stamp(self.end),
               gpu_smoothed=round(self.util,1),state="training"))
+
+
+class FullPace(Pace):
+    """Unpaced main-line trainer; the supervisor keeps emergency safety trips."""
+
+    def __init__(self, root, log):
+        self.root = root
+        self.log = log
+        self.session = root / "session.json"
+        self.duration = int(os.environ["NIGHT_SECONDS"])
+        self.start = None
+        self.end = None
+        self.last_hour = 0
+        self.durations = []
+        self.manual = False
+        self.reset_gaps()
+        if self.session.exists():
+            d = json.loads(self.session.read_text(encoding="utf8"))
+            self.start = d["start"]
+            self.end = d["deadline"]
+            self.last_hour = int((time.time() - self.start) // 3600)
+        self.log("[full] unpaced training; emergency supervisor stays active")
+
+    def finished(self):
+        self.manual = self.manual or stopped(self.root)
+        return self.manual or (self.end is not None and time.time() >= self.end)
+
+    def sleep(self, seconds):
+        if self.end is not None:
+            seconds = min(seconds, max(0., self.end - time.time()))
+        if seconds > 0:
+            time.sleep(seconds)
+
+    def gap(self, phase):
+        if self.finished():
+            self.log("[full] stop or deadline during update")
+            raise SystemExit(0)
+
+    def ready(self, guard, step):
+        if self.start is None:
+            self.start = time.time()
+            self.end = self.start + self.duration
+            write(self.session, dict(
+                start=self.start, deadline=self.end, seconds=self.duration,
+                started_local=stamp(self.start), end_local=stamp(self.end),
+                initial_step=step, mode="full"))
+            self.log(f"[full] {stamp(self.start)} to {stamp(self.end)}")
+        from resguard import ram_free_gb, commit_free_gb
+        warned = False
+        while not self.finished():
+            if self.end - time.time() < max([35., *(x * 1.25 for x in self.durations[-5:])]):
+                self.log("[full] waiting for the deadline, no new partial update")
+                while not self.finished():
+                    self.sleep(1.)
+                return False
+            ram, commit = ram_free_gb(), commit_free_gb()
+            if ram >= guard.min_ram_gb and commit >= guard.min_commit_gb:
+                self.began = time.monotonic()
+                return True
+            if not warned:
+                self.log(f"[full] holding: RAM {ram:.2f}, commit {commit:.2f}")
+                warned = True
+            self.sleep(3.)
+        return False
+
+    def checkpoint(self, save, step, update):
+        duration = time.monotonic() - self.began
+        self.durations.append(min(90., duration))
+        hour = int((time.time() - self.start) // 3600)
+        if update == 1 or hour > self.last_hour:
+            save("latest.pt")
+            if hour > self.last_hour and hour < 10:
+                save(f"hour-{hour:02d}.pt")
+            self.last_hour = hour
+        write(self.root / "status.json", dict(
+            updated=stamp(time.time()), pid=os.getpid(), step=step,
+            seconds_per_update=round(duration, 2), deadline=stamp(self.end),
+            state="training", mode="full"))
