@@ -1,3 +1,14 @@
+diff --git a/.gitignore b/.gitignore
+index d86173e..c1e7e13 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -30,3 +30,6 @@ __pycache__/
+ *.log
+ engine-py/python/tests/_traces/
+ tools/headless_oracle/*_err.txt
++
++# Local training artifacts (large, regenerable)
++engine-py/runs/
 diff --git a/engine-py/Cargo.lock b/engine-py/Cargo.lock
 index 3f76854..cbd7352 100644
 --- a/engine-py/Cargo.lock
@@ -22350,6 +22361,185 @@ index 7cdcf58..c23564d 100644
 -    );
 -    assert!(facedown_hand > 0 && postboss > 0);
  }
+diff --git a/engine-py/tests/reward_audit_probe_1221.rs b/engine-py/tests/reward_audit_probe_1221.rs
+new file mode 100644
+index 0000000..42d44a5
+--- /dev/null
++++ b/engine-py/tests/reward_audit_probe_1221.rs
+@@ -0,0 +1,173 @@
++//! Temporary read-only audit probe for the 2026-12-21 reward question.
++//! Compares reward shapes on identical seeds and identical scripted clears.
++use balatro_engine::game::{BlindKind, State};
++use balatro_engine::hand_eval::HAND_TYPES;
++use balatro_env::core::{clear_margin, seed_from_int, Action, EnvConfig, EnvCore, UnlockMode};
++
++fn boost(e: &mut EnvCore) {
++    let req = e.game.blind.as_ref().unwrap().chips;
++    let b = if req.is_finite() { (16.0 * req).sqrt().max(1.0) } else { 1e150 };
++    for h in HAND_TYPES {
++        e.game.levels.debug_set_chips_mult(h, b * 4.0, b / 4.0);
++    }
++}
++
++fn scripted(e: &mut EnvCore) -> Action {
++    match e.game.state {
++        State::BlindSelect => Action::SelectBlind,
++        State::SelectingHand => {
++            boost(e);
++            let mut pos: Vec<usize> =
++                (0..e.game.hand.len()).filter(|&i| e.game.hand[i].forced_selection).collect();
++            for i in 0..e.game.hand.len() {
++                if pos.len() >= 5.min(e.game.hand.len()) { break; }
++                if !pos.contains(&i) { pos.push(i); }
++            }
++            pos.sort_unstable();
++            Action::Play(pos)
++        }
++        State::RoundEval => Action::CashOut,
++        State::Shop => Action::EndShop,
++        s => panic!("unexpected state {s:?}"),
++    }
++}
++
++#[derive(Default)]
++struct Result {
++    events: Vec<String>,
++    total: f64,
++    skip_total: f64,
++    clear_rewards: Vec<f64>,
++    clear_chips: Vec<(f64, f64)>, // (chips, requirement) at the clear step
++    clear_scores_for_old: Vec<(f64, f64)>,
++}
++
++fn run(live: f64, pos: f64, score_coef: f64, margin_coef: f64,
++       skip_small: bool, skip_big: bool) -> Result {
++    let mut cfg = EnvConfig::default().with_obs_version(5);
++    cfg.deck = 1;
++    cfg.stake = 8;
++    cfg.unlock_mode = UnlockMode::Full;
++    cfg.reward.blind_base = 0.0;
++    cfg.reward.boss_extra = 0.0;
++    cfg.reward.position_clear = pos;
++    cfg.reward.win_bonus = 1.0;
++    cfg.reward.loss_fixed = Some(-1.0);
++    cfg.reward.score_coef = score_coef;
++    cfg.reward.margin_coef = margin_coef;
++    cfg.live_progress = live;
++
++    let mut e = EnvCore::new(cfg);
++    e.reset(&seed_from_int(5));
++    e.game.tag_small = "tag_investment".into();
++    e.game.tag_big = "tag_investment".into();
++    let mut r = Result::default();
++
++    for _ in 0..500 {
++        if e.done { break; }
++        let state = e.game.state;
++        let ante = e.game.ante;
++        let kind_before = e.game.blind.as_ref().map(|b| b.kind);
++        let req_before = e.game.blind.as_ref().map(|b| b.chips).unwrap_or(0.0);
++        let chips_before = e.game.chips;
++        let paid_before = e.position_paid;
++
++        let action = if state == State::BlindSelect {
++            let on_deck = e.blind_on_deck();
++            let skip = ante == 1 && ((on_deck == BlindKind::Small && skip_small) || (on_deck == BlindKind::Big && skip_big));
++            if skip { Action::SkipBlind } else { Action::SelectBlind }
++        } else { scripted(&mut e) };
++
++        let out = e.step(&action).unwrap();
++        r.total += out.reward;
++        if matches!(action, Action::SkipBlind) { r.skip_total += out.reward; }
++        if out.reward.abs() > 1e-12 || matches!(action, Action::SkipBlind) {
++            r.events.push(format!(
++                "ante={} state={:?} blind={:?} action={:?} reward={:.6} chips={:.1} req={:.1} position_paid={}->{}",
++                ante, state, kind_before, action, out.reward, e.game.chips, req_before, paid_before, e.position_paid));
++        }
++        if out.blind_cleared && ante == 1 {
++            r.clear_rewards.push(out.reward);
++            r.clear_chips.push((e.game.chips, req_before));
++            r.clear_scores_for_old.push((chips_before, req_before));
++        }
++        if out.blind_cleared && ante == 1 && kind_before == Some(BlindKind::Boss) {
++            break;
++        }
++    }
++    r
++}
++
++fn show(title: &str, live: f64, pos: f64, score: f64, margin: f64, ss: bool, sb: bool) -> Result {
++    let r = run(live, pos, score, margin, ss, sb);
++    println!("\n=== {title} (live={live}, position_clear={pos}, score_coef={score}, margin_coef={margin}, skip_small={ss}, skip_big={sb}) ===");
++    for ev in &r.events { println!("  {ev}"); }
++    println!("  clear_rewards={:?} total={:.6} skip_total={:.6}", r.clear_rewards, r.total, r.skip_total);
++    r
++}
++
++#[test]
++fn reward_shape_audit_2026_12_21() {
++    // Current run: live_progress=.05 + reward_position_clear=.05.
++    let c_all = show("CURRENT all-clear", 0.05, 0.05, 0.0, 0.0, false, false);
++    let c_skip1 = show("CURRENT skip 1-1 then clear", 0.05, 0.05, 0.0, 0.0, true, false);
++    let c_skip2 = show("CURRENT skip 1-1 and 1-2 then clear 1-3", 0.05, 0.05, 0.0, 0.0, true, true);
++    let c_skip_big = show("CURRENT clear 1-1, skip 1-2, clear 1-3", 0.05, 0.05, 0.0, 0.0, false, true);
++
++    // Legacy position-only: live_progress=0, position_clear=.05 (skip is repaid on a later clear).
++    let p_all = show("POSITION-ONLY all-clear", 0.0, 0.05, 0.0, 0.0, false, false);
++    let p_skip1 = show("POSITION-ONLY skip 1-1 then clear", 0.0, 0.05, 0.0, 0.0, true, false);
++    let p_skip2 = show("POSITION-ONLY skip 1-1 and 1-2 then clear 1-3", 0.0, 0.05, 0.0, 0.0, true, true);
++
++    // Pure live_progress: capped score-progress shaping without position_clear.
++    let live_all = show("LIVE-ONLY all-clear", 0.05, 0.0, 0.0, 0.0, false, false);
++    let live_skip2 = show("LIVE-ONLY skip 1-1 and 1-2 then clear 1-3", 0.05, 0.0, 0.0, 0.0, true, true);
++
++    // Old score-shaping (never enabled in current run; illustrative coef only).
++    let old_score = show("OLD score_coef=.05 all-clear", 0.0, 0.0, 0.05, 0.0, false, false);
++    let old_margin = show("OLD margin_coef=.05 only", 0.0, 0.0, 0.0, 0.05, false, false);
++
++    // Current run: every blind fully cleared pays .05 live + .05 position = .10,
++    // including 16x overkill, because live_progress saturates at the requirement.
++    assert!((c_all.clear_rewards[0] - 0.10).abs() < 1e-9, "clear 1-1: {:?}", c_all.clear_rewards);
++    assert!((c_all.clear_rewards[1] - 0.10).abs() < 1e-9, "clear 1-2: {:?}", c_all.clear_rewards);
++    assert!((c_all.clear_rewards[2] - 0.10).abs() < 1e-9, "clear 1-3: {:?}", c_all.clear_rewards);
++
++    // Skipping 1-1 loses .10 vs clearing it: current total 1-1..1-3 is .20 vs .30.
++    assert!((c_all.total - 0.30).abs() < 1e-9, "current all total {:?}", c_all.total);
++    assert!((c_skip1.total - 0.20).abs() < 1e-9, "current skip1 total {:?}", c_skip1.total);
++    assert!((c_skip2.total - 0.10).abs() < 1e-9, "current skip1+2 total {:?}", c_skip2.total);
++    assert!((c_skip_big.total - 0.20).abs() < 1e-9, "current skipbig total {:?}", c_skip_big.total);
++    assert_eq!(c_skip1.skip_total, 0.0);
++    assert_eq!(c_skip2.skip_total, 0.0);
++    assert_eq!(c_skip_big.skip_total, 0.0);
++
++    // The same loss is present in live_progress alone: .15 -> .05 after two skips.
++    assert!((live_all.total - 0.15).abs() < 1e-9, "live all total {:?}", live_all.total);
++    assert!((live_skip2.total - 0.05).abs() < 1e-9, "live skip1+2 total {:?}", live_skip2.total);
++
++    // Legacy position-only conserves total: all-clear .15, any skip pattern then 1-3 .15.
++    assert!((p_all.total - 0.15).abs() < 1e-9, "position all total {:?}", p_all.total);
++    assert!((p_skip1.total - 0.15).abs() < 1e-9, "position skip1 total {:?}", p_skip1.total);
++    assert!((p_skip2.total - 0.15).abs() < 1e-9, "position skip1+2 total {:?}", p_skip2.total);
++    assert_eq!(p_skip1.skip_total, 0.0);
++
++    // Old margin: 0 at exact clear, full coefficient at 10x, capped above 10x.
++    assert_eq!(clear_margin(300.0, 300.0, 1.0), 0.0);
++    assert!((clear_margin(3000.0, 300.0, 1.0) - 1.0).abs() < 1e-12);
++    assert!((clear_margin(30000.0, 300.0, 1.0) - 1.0).abs() < 1e-12);
++    assert!((old_margin.clear_rewards[0] - 0.05).abs() < 1e-9, "old margin clear1 {:?}", old_margin.clear_rewards);
++    assert!((old_margin.total - 0.15).abs() < 1e-9, "old margin total {:?}", old_margin.total);
++
++    // Old score_coef is uncapped and monotone in raw chips: show the actual values.
++    println!("\n=== old formula values on the actual clear chips (chips, req) ===");
++    for (i, (chips, req)) in old_score.clear_chips.iter().enumerate() {
++        let ln = ((1.0 + chips).ln()).max(0.0);
++        let margin = if *chips <= *req || !req.is_finite() || *req <= 0.0 { 0.0 } else { ((chips / req).log10() / 1.0).clamp(0.0, 1.0) };
++        println!("  blind#{} chips={:.3} req={:.3} score_coef=.05 => {:.6}; margin_coef=.05 => {:.6}",
++                 i + 1, chips, req, 0.05 * ln, 0.05 * margin);
++    }
++    println!("  old_score clear_rewards={:?} total={:.6}", old_score.clear_rewards, old_score.total);
++    println!("  old_margin clear_rewards={:?} total={:.6}", old_margin.clear_rewards, old_margin.total);
++}
++
 diff --git a/engine-py/tests/tactics.rs b/engine-py/tests/tactics.rs
 index 46dc5cb..4f87898 100644
 --- a/engine-py/tests/tactics.rs
